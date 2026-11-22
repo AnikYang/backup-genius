@@ -24,8 +24,9 @@ final class Repository {
     private let interruption: (@Sendable (InterruptionPoint) throws -> Void)?
 
     static func enroll(_ tree: Tree, volume: VolumeInfo, sourceIdentity: String, source: URL, host: UUID,
-                       disk: Tree? = nil) throws -> Marker {
+                       disk: Tree? = nil, requireNew: Bool = false) throws -> Marker {
         if try tree.entry(controlName) != nil || tree.entry(identityName) != nil {
+            guard !requireNew else { throw BackupError.message("所选位置已有备份记录，请重新选择空文件夹。") }
             let folder = try locatedTree(tree, volume: volume, disk: disk)
             let marker = try Self.marker(folder, volume: volume)
             guard marker.portable || marker.sourceIdentity == sourceIdentity else {
@@ -135,6 +136,36 @@ final class Repository {
             throw BackupError.message("备份识别文件格式无效")
         }
         return identity
+    }
+
+    /// Only an explicit rebind may move the standalone folder pointer. Normal opens remain path-bound.
+    static func confirmRelink(_ tree: Tree, on disk: Tree, volume: VolumeInfo, job: BackupJob,
+                              catalog: Catalog, host: UUID) throws {
+        let relative = try relativeLocation(tree, on: disk)
+        if try tree.entry(controlName) != nil || tree.entry(identityName) == nil ||
+            (try? readIdentity(tree, format: volume.format)) != nil {
+            let located = try locatedTree(tree, volume: volume, disk: disk)
+            guard try marker(located, volume: volume).job == job.id else {
+                throw BackupError.message("所选文件夹不属于原备份任务。")
+            }
+            return
+        }
+        let located = try Tree(tree.url, controlTree: disk.subtree(storagePath(job.id)))
+        let lease = try Repository(tree: located, volume: volume, job: job, catalog: catalog, host: host, interruption: nil)
+        try withExtendedLifetime(lease) {
+            let pointer = try tree.readDocument(BackupIdentity.self, from: identityName)
+            guard pointer.job == job.id, pointer.layout == 1, pointer.format == volume.format,
+                  pointer.folder == job.targetRelativePath, !pointer.folder.isEmpty,
+                  try disk.entry(pointer.folder) == nil else {
+                throw BackupError.message("无法确认这是移动后的原备份，请选择原文件夹。")
+            }
+            guard try !lease.needsRecovery() else {
+                throw BackupError.message("原备份还有未完成的写入。请先将文件夹放回「\(pointer.folder)」完成恢复。")
+            }
+            try catalog.set("target.relinkedVerify", "1")
+            let updated = BackupIdentity(layout: 1, job: job.id, format: volume.format, folder: relative)
+            try located.writeDocument(updated, at: identityName, replacing: true, stagingIn: stagePath, hidden: true)
+        }
     }
 
     static func checkIdentitySlot(_ tree: Tree, job: UUID, format: DiskFormat) throws {

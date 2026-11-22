@@ -21,12 +21,11 @@ struct SetupView: View {
     @ViewState private var failure: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Label(mode == .configure ? "设置备份" : "打开已有备份",
-                  systemImage: mode == .configure ? "externaldrive.badge.plus" : "archivebox")
-                .font(.title2.weight(.semibold))
-                .padding(.horizontal, 20)
-                .padding(.top, 21)
+        VStack(spacing: 0) {
+            SheetHeader(symbol: mode == .configure ? "externaldrive.badge.plus" : "archivebox",
+                        title: mode == .configure ? "设置备份" : "打开已有备份",
+                        subtitle: mode == .configure ? "选择源文件夹与硬盘上的备份位置。"
+                                                     : "打开硬盘上的 BackupGenius 主目录，继续浏览和恢复。")
             Form {
                 Section("文件夹") {
                     if mode == .configure {
@@ -80,20 +79,18 @@ struct SetupView: View {
             }
             .formStyle(.grouped)
             .scrollBounceBehavior(.basedOnSize)
-            Divider()
-            HStack {
-                if pending { ProgressView().controlSize(.small) }
-                Spacer()
-                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction).disabled(pending)
-                Button(mode == .configure ? "保存任务" : "打开") { save() }
-                    .buttonStyle(.borderedProminent)
+
+            SheetActions(pending: pending, cancelTitle: "取消") {
+                CapsuleButton(title: mode == .configure ? "保存任务" : "打开",
+                              systemImage: mode == .configure ? "checkmark" : "arrow.right",
+                              action: save)
                     .keyboardShortcut(.defaultAction)
                     .disabled(target == nil || volume == nil || (mode == .configure && source == nil) || pending || checkingDisk)
+                    .frame(maxWidth: 260)
             }
-            .padding(.horizontal, 20)
-            .padding(.bottom, 17)
         }
-        .frame(width: 565, height: mode == .configure ? 565 : 310)
+        .frame(width: 580, height: mode == .configure ? 620 : 400)
+        .background(CardWindowBackground())
         .interactiveDismissDisabled(pending)
         .onAppear {
             if mode == .configure {
@@ -196,7 +193,7 @@ struct SetupView: View {
                     }
                     model.page = .history
                     model.loadRecords()
-                case .takeover, .guide:
+                case .takeover, .guide, .restartGuide:
                     return
                 }
                 dismiss()
@@ -204,6 +201,59 @@ struct SetupView: View {
                 failure = error.localizedDescription
             }
         }
+    }
+}
+
+/// 弹窗统一的配对卡片式头部：小产品图 + 居中标题 + 说明。
+struct SheetHeader: View {
+    let symbol: String
+    let title: String
+    var subtitle: String?
+    var tint: Color = .accentColor
+
+    var body: some View {
+        VStack(spacing: 12) {
+            HeroArtwork(symbol: symbol, tint: tint, size: 68)
+            Text(title)
+                .roundedTitle()
+                .multilineTextAlignment(.center)
+            if let subtitle {
+                Text(subtitle)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 420)
+            }
+        }
+        .padding(.top, 24)
+        .padding(.bottom, 16)
+        .padding(.horizontal, 24)
+        .frame(maxWidth: .infinity)
+    }
+}
+
+/// 弹窗底部：胶囊主按钮居中，取消为纯文字次要按钮。
+struct SheetActions<Actions: View>: View {
+    var pending = false
+    var cancelTitle = "取消"
+    @ViewBuilder var actions: Actions
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 12) {
+            if pending {
+                ProgressView().controlSize(.small)
+            }
+            actions
+                .frame(maxWidth: .infinity)
+            TextActionButton(title: cancelTitle, tint: .secondary) { dismiss() }
+                .keyboardShortcut(.cancelAction)
+                .disabled(pending)
+        }
+        .padding(.horizontal, 26)
+        .padding(.vertical, 18)
     }
 }
 
@@ -247,50 +297,61 @@ struct TakeoverView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 15) {
-            Label("接管同步", systemImage: "arrow.left.arrow.right.circle").font(.title2.weight(.semibold))
-            Text("首次接管请选择空文件夹。已有源文件夹会先预览两端的差异。")
-                .foregroundStyle(.secondary)
-            Button("选择源文件夹并检查…") { inspect() }.disabled(working)
-            if let preview {
-                if preview.resuming { Text("将继续上次确认的接管操作。") }
-                if preview.changes.isEmpty { Text("两端文件内容一致。") }
-                List(preview.changes) { change in
-                    HStack {
-                        VStack(alignment: .leading) {
-                            Text(change.path).lineLimit(1).truncationMode(.middle).help(change.path)
-                            Text(label(change.kind)).font(.caption).foregroundStyle(.secondary)
-                        }
-                        Spacer(minLength: 0)
-                        if change.kind == .conflict && !preview.resuming {
-                            Picker("处理冲突", selection: Binding(get: { choices[change.path] }, set: { choices[change.path] = $0 })) {
-                                Text("请选择").tag(nil as TakeoverChoice?)
-                                Text("保留本机").tag(TakeoverChoice.local as TakeoverChoice?)
-                                Text("保留硬盘").tag(TakeoverChoice.disk as TakeoverChoice?)
-                                if change.canKeepBoth { Text("保留两份").tag(TakeoverChoice.both as TakeoverChoice?) }
+        VStack(spacing: 0) {
+            SheetHeader(symbol: "arrow.left.arrow.right.circle", title: "接管同步",
+                        subtitle: "首次接管请选择空文件夹。已有源文件夹会先预览两端的差异。")
+            VStack(alignment: .leading, spacing: 12) {
+                Button("选择源文件夹并检查…") { inspect() }
+                    .disabled(working)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if let preview {
+                    if preview.resuming { Text("将继续上次确认的接管操作。") }
+                    if preview.changes.isEmpty { Text("两端文件内容一致。") }
+                    List(preview.changes) { change in
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text(change.path).lineLimit(1).truncationMode(.middle).help(change.path)
+                                Text(label(change.kind)).font(.caption).foregroundStyle(.secondary)
                             }
-                            .labelsHidden()
-                            .fixedSize(horizontal: true, vertical: false)
-                            .accessibilityLabel("处理 \(change.path) 的冲突")
+                            Spacer(minLength: 0)
+                            if change.kind == .conflict && !preview.resuming {
+                                Picker("处理冲突", selection: Binding(get: { choices[change.path] }, set: { choices[change.path] = $0 })) {
+                                    Text("请选择").tag(nil as TakeoverChoice?)
+                                    Text("保留本机").tag(TakeoverChoice.local as TakeoverChoice?)
+                                    Text("保留硬盘").tag(TakeoverChoice.disk as TakeoverChoice?)
+                                    if change.canKeepBoth { Text("保留两份").tag(TakeoverChoice.both as TakeoverChoice?) }
+                                }
+                                .labelsHidden()
+                                .fixedSize(horizontal: true, vertical: false)
+                                .accessibilityLabel("处理 \(change.path) 的冲突")
+                            }
                         }
                     }
+                    .listStyle(.inset)
+                    .frame(minHeight: 160)
+                } else {
+                    ContentUnavailableView("尚未检查", systemImage: "arrow.left.arrow.right",
+                                           description: Text("选择源文件夹后，这里会列出两端需要处理的变化。"))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                .listStyle(.inset)
-            } else { Spacer() }
-            if let error {
-                Text(error).foregroundStyle(.orange).textSelection(.enabled)
-                    .lineLimit(3).help(error).fixedSize(horizontal: false, vertical: true)
+                if let error {
+                    Text(error).foregroundStyle(.orange).textSelection(.enabled)
+                        .lineLimit(3).help(error).fixedSize(horizontal: false, vertical: true)
+                }
             }
-            HStack {
-                if working { ProgressView().controlSize(.small).accessibilityLabel("正在检查或对齐文件") }
-                Spacer()
-                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction).disabled(working)
-                Button(preview?.resuming == true ? "继续接管" : "对齐并接管") { confirm() }
-                    .buttonStyle(.borderedProminent).disabled(working || !canConfirm)
+            .padding(.horizontal, 26)
+            .frame(maxHeight: .infinity)
+
+            SheetActions(pending: working) {
+                CapsuleButton(title: preview?.resuming == true ? "继续接管" : "对齐并接管",
+                              systemImage: "arrow.left.arrow.right",
+                              action: confirm)
+                    .disabled(working || !canConfirm)
+                    .frame(maxWidth: 300)
             }
         }
-        .padding(22)
-        .frame(width: 645, height: 445)
+        .frame(width: 640, height: 560)
+        .background(CardWindowBackground())
         .interactiveDismissDisabled(working)
     }
 
@@ -356,31 +417,41 @@ struct ActivityScreen: View {
                 } else if matching.isEmpty {
                     ContentUnavailableView.search(text: query)
                 } else {
-                    Table(matching, selection: $selection) {
-                        TableColumn("操作") { item in
-                            Label(item.kind.title, systemImage: item.kind.symbol)
-                                .foregroundStyle(item.kind == .issue ? Color.orange : Color.primary)
+                    List(matching, selection: $selection) { item in
+                        HStack(spacing: 10) {
+                            Image(systemName: item.kind.symbol)
+                                .font(.title3)
+                                .foregroundStyle(item.kind == .issue ? Color.orange : Color.accentColor)
+                                .frame(width: 26)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(item.path)
+                                    .font(.callout)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .help(item.detail ?? item.path)
+                                HStack(spacing: 6) {
+                                    Text(item.kind.title)
+                                    Text(item.date.formatted(date: .abbreviated, time: .shortened))
+                                        .help(item.date.formatted(date: .long, time: .standard))
+                                    if item.bytes > 0 {
+                                        Text(byteCount(item.bytes)).monospacedDigit()
+                                    }
+                                }
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            }
                         }
-                        .width(min: 76, ideal: 90, max: 120)
-                        TableColumn("文件") { item in
-                            Text(item.path).lineLimit(1).truncationMode(.middle)
-                                .help(item.detail ?? item.path)
-                        }
-                        .width(min: 96, ideal: 260)
-                        TableColumn("时间") { item in
-                            Text(item.date.formatted(date: .abbreviated, time: .shortened))
-                                .foregroundStyle(.secondary).lineLimit(1)
-                                .help(item.date.formatted(date: .long, time: .standard))
-                        }
-                        .width(min: 115, ideal: 146, max: 195)
-                        TableColumn("写入") { item in
-                            Text(item.bytes == 0 ? "—" : byteCount(item.bytes)).monospacedDigit().lineLimit(1)
-                        }
-                        .width(min: 58, ideal: 80, max: 120)
+                        .padding(.vertical, 5)
+                        .tag(item.id)
+                        .accessibilityElement(children: .combine)
                     }
+                    .listStyle(.inset)
+                    .animation(.cardSpring, value: matching.map(\.id))
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .animation(.cardSpring, value: model.activities.isEmpty)
             if let selection, let item = matching.first(where: { $0.id == selection }) {
                 Divider()
                 ScrollView {
@@ -398,8 +469,11 @@ struct ActivityScreen: View {
                 }
                 .frame(height: 88)
                 .scrollBounceBehavior(.basedOnSize)
+                .cardTransition()
             }
         }
+        .cardSurface()
+        .padding(CardMetrics.spacing)
         .searchable(text: $query, prompt: "搜索活动")
     }
 }
@@ -425,30 +499,38 @@ struct VersionHistoryScreen: View {
                 } else if matching.isEmpty {
                     ContentUnavailableView.search(text: query).frame(maxHeight: .infinity)
                 } else {
-                    Table(matching, selection: $selection) {
-                        TableColumn("文件") { item in
-                            Label(item.path, systemImage: "doc")
-                                .lineLimit(1).truncationMode(.middle)
-                                .help(item.path)
+                    List(matching, selection: $selection) { item in
+                        HStack(spacing: 10) {
+                            Image(systemName: "doc")
+                                .font(.title3)
+                                .foregroundStyle(.tint)
+                                .frame(width: 24)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(item.path)
+                                    .font(.callout)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .help(item.path)
+                                Text("\(item.date.formatted(date: .abbreviated, time: .shortened)) · \(item.reason.title)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .help(item.date.formatted(date: .long, time: .standard))
+                            }
+                            Spacer(minLength: 0)
+                            Text(byteCount(item.size))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
                         }
-                        .width(min: 105, ideal: 250)
-                        TableColumn("版本日期") { item in
-                            Text(item.date.formatted(date: .abbreviated, time: .shortened))
-                                .lineLimit(1)
-                                .help(item.date.formatted(date: .long, time: .standard))
+                        .padding(.vertical, 5)
+                        .tag(item.id)
+                        .accessibilityElement(children: .combine)
+                        .contextMenu {
+                            Button("恢复此版本…") { model.restore(item.id) }.disabled(!model.canRestore)
                         }
-                        .width(min: 110, ideal: 146, max: 190)
-                        TableColumn("来源") { item in Text(item.reason.title) }.width(min: 60, ideal: 75, max: 115)
-                        TableColumn("大小") { item in Text(byteCount(item.size)).monospacedDigit() }
-                            .width(min: 58, ideal: 85, max: 118)
                     }
-                    .contextMenu(forSelectionType: UUID.self) { ids in
-                        if let id = ids.first {
-                            Button("恢复此版本…") { model.restore(id) }.disabled(!model.canRestore)
-                        }
-                    } primaryAction: { ids in
-                        if let id = ids.first { model.restore(id) }
-                    }
+                    .listStyle(.inset)
+                    .animation(.cardSpring, value: matching.map(\.id))
                 }
             }
             Divider()
@@ -467,6 +549,7 @@ struct VersionHistoryScreen: View {
                         .disabled(!model.canRestore || model.progress.trackedFiles == 0)
                     Button("恢复所选版本…") { model.restore(selection) }
                         .buttonStyle(.borderedProminent)
+                        .buttonBorderShape(.capsule)
                         .disabled(!model.canRestore || !matching.contains(where: { $0.id == selection }))
                 }
             }
@@ -481,55 +564,60 @@ struct AppSettings: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        Form {
-            Section("启动") {
-                Toggle("登录时启动 Backup Genius", isOn: Binding(
-                    get: { model.loginEnabled }, set: { model.setLogin($0) }
-                ))
-                if model.loginNeedsApproval {
-                    Button("在系统设置中批准") { SMAppService.openSystemSettingsLoginItems() }
-                }
-            }
-            Section("备份") {
-                Picker("连接已登记硬盘时", selection: Binding(
-                    get: { model.askOnConnect }, set: { model.setAskOnConnect($0) }
-                )) {
-                    Text("询问是否备份").tag(true)
-                    Text("按任务设置自动备份").tag(false)
-                }
-                if let job = model.job {
-                    Toggle("允许此任务自动同步", isOn: Binding(
-                        get: { model.job?.automatic ?? false }, set: { model.setAutomatic($0) }
+        VStack(spacing: 0) {
+            SheetHeader(symbol: "gearshape", title: "设置",
+                        subtitle: "备份方式、登录启动与硬盘类型。")
+            Form {
+                Section("启动") {
+                    Toggle("登录时启动 Backup Genius", isOn: Binding(
+                        get: { model.loginEnabled }, set: { model.setLogin($0) }
                     ))
-                    .disabled(job.restoreOnly)
-                    Toggle("备份完成后自动推出硬盘", isOn: Binding(
-                        get: { model.job?.ejectAfterBackup == true }, set: { model.setEjectAfterBackup($0) }
-                    ))
-                    .disabled(job.restoreOnly || model.progress.state.busy || model.ejecting)
-                    ExistingFilesOptions(policy: Binding(
-                        get: { model.job?.existingFilesPolicy ?? .preserve }, set: { model.setExistingFilesPolicy($0) }
-                    ))
-                    .disabled(job.restoreOnly || model.progress.state.busy)
-                    LabeledContent("历史保留", value: "\(BackupJob.retentionDays) 天")
-                    if model.organizedStorage {
-                        Label("备份目录已整理", systemImage: "checkmark.circle")
-                    } else {
-                        Button("整理备份目录…", action: model.organizeBackupDirectory)
-                            .disabled(model.progress.state.busy || model.restoring || model.ejecting ||
-                                      (model.volume == nil && model.progress.state != .needsAttention))
+                    if model.loginNeedsApproval {
+                        Button("在系统设置中批准") { SMAppService.openSystemSettingsLoginItems() }
                     }
                 }
-                Button("设置备份…") {
-                    openWindow(id: "main")
-                    model.setup = .guide
+                Section("备份") {
+                    Picker("连接已登记硬盘时", selection: Binding(
+                        get: { model.askOnConnect }, set: { model.setAskOnConnect($0) }
+                    )) {
+                        Text("询问是否备份").tag(true)
+                        Text("按任务设置自动备份").tag(false)
+                    }
+                    if let job = model.job {
+                        Toggle("允许此任务自动同步", isOn: Binding(
+                            get: { model.job?.automatic ?? false }, set: { model.setAutomatic($0) }
+                        ))
+                        .disabled(job.restoreOnly)
+                        Toggle("备份完成后自动推出硬盘", isOn: Binding(
+                            get: { model.job?.ejectAfterBackup == true }, set: { model.setEjectAfterBackup($0) }
+                        ))
+                        .disabled(job.restoreOnly || model.progress.state.busy || model.ejecting)
+                        ExistingFilesOptions(policy: Binding(
+                            get: { model.job?.existingFilesPolicy ?? .preserve }, set: { model.setExistingFilesPolicy($0) }
+                        ))
+                        .disabled(job.restoreOnly || model.progress.state.busy)
+                        LabeledContent("历史保留", value: "\(BackupJob.retentionDays) 天")
+                        if model.organizedStorage {
+                            Label("备份目录已整理", systemImage: "checkmark.circle")
+                        } else {
+                            Button("整理备份目录…", action: model.organizeBackupDirectory)
+                                .disabled(model.progress.state.busy || model.restoring || model.ejecting ||
+                                          (model.volume == nil && model.progress.state != .needsAttention))
+                        }
+                    }
+                    Button("设置备份…") {
+                        openWindow(id: "main")
+                        model.openBackupGuide()
+                    }
+                    .disabled(model.progress.state.busy || model.restoring || model.ejecting)
                 }
-                .disabled(model.progress.state.busy || model.restoring || model.ejecting)
+                if let device = model.volume?.device { mediumPicker("备份硬盘类型", device) }
+                if let device = model.sourceDevice { mediumPicker("源硬盘类型", device) }
             }
-            if let device = model.volume?.device { mediumPicker("备份硬盘类型", device) }
-            if let device = model.sourceDevice { mediumPicker("源硬盘类型", device) }
+            .formStyle(.grouped)
         }
-        .formStyle(.grouped)
-        .frame(width: 520, height: 510)
+        .background(CardWindowBackground())
+        .frame(width: 540, height: 600)
         .onAppear { model.refreshLoginStatus() }
     }
 

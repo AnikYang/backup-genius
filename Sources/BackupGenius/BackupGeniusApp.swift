@@ -20,13 +20,13 @@ struct BackupGeniusApp: App {
     var body: some Scene {
         Window("Backup Genius", id: "main") {
             MainWindow(model: model)
-                .frame(minWidth: 800, minHeight: 540)
+                .frame(minWidth: 440, minHeight: 740)
         }
-        .defaultSize(width: 1000, height: 680)
+        .defaultSize(width: 480, height: 860)
         .windowResizability(.contentMinSize)
         .commands {
             CommandGroup(after: .newItem) {
-                Button("新手引导…") { model.setup = .guide }
+                Button("新手引导…") { model.openBackupGuide() }
                     .keyboardShortcut("n", modifiers: [.command, .shift])
                 Button("打开已有备份…") { model.setup = .existing }
             }
@@ -72,7 +72,7 @@ final class Lifecycle: NSObject, NSApplicationDelegate {
 }
 
 enum SetupMode: String, Identifiable {
-    case guide, configure, existing, takeover
+    case guide, restartGuide, configure, existing, takeover
     var id: Self { self }
 }
 
@@ -99,6 +99,12 @@ enum Page: String, CaseIterable, Identifiable {
     }
 }
 
+struct GuideRestart {
+    let job: UUID
+    let volumeID: String
+    let mount: URL
+}
+
 @MainActor
 @Observable
 final class AppModel {
@@ -110,6 +116,7 @@ final class AppModel {
     private(set) var job: BackupJob?
     private var preferredDisk = UserDefaults.standard.string(forKey: "selectedBackupDisk")
     private var preferredFolders = UserDefaults.standard.dictionary(forKey: "selectedBackupFolders") as? [String: String] ?? [:]
+    var followingSeconds: Double?
     var runningFolder: UUID?
     var diskProgress: [String: SyncProgress] = [:]
     var media: [String: StorageMedium] = [:]
@@ -128,6 +135,8 @@ final class AppModel {
     var speedReport: DiskSpeedReport?
     private var diagnosingDisk: String?
     var setup: SetupMode?
+    private(set) var guideRestart: GuideRestart?
+    private var offeredRestarts: Set<String> = []
     var page: Page = .overview
     var error: String?
     private var restoringJob: UUID?
@@ -164,6 +173,7 @@ final class AppModel {
         observer = Task { [weak self] in
             for await snapshot in await coordinator.updates() {
                 guard let self else { return }
+                self.followingSeconds = snapshot.followingSeconds
                 self.runningFolder = snapshot.running
                 self.diskProgress = snapshot.diskProgress
                 self.media = snapshot.media
@@ -176,6 +186,9 @@ final class AppModel {
                     self.backupPrompts = snapshot.backupPrompts
                 }
                 self.updateSelection(snapshot)
+                self.offeredRestarts.formIntersection(snapshot.connectedDisks)
+                if self.setup == nil, !snapshot.busy, let disk = self.selectedDiskID,
+                   !self.offeredRestarts.contains(disk) { self.offerRestartGuide() }
             }
         }
         Task { [weak self] in
@@ -265,7 +278,9 @@ final class AppModel {
     var foldersOnSelectedDisk: [BackupFolderStatus] { folders.filter { $0.job.volumeID.uppercased() == selectedDiskID } }
     var selectedDiskName: String? { selectedDisk.map { diskName($0) } ?? job?.volumeName }
     var runningDiskID: String? { folders.first { $0.id == runningFolder }?.job.volumeID.uppercased() }
-    var selectedDiskPrompt: BackupPrompt? { backupPrompts.first { $0.volumeID == selectedDiskID } }
+    var selectedDiskPrompt: BackupPrompt? {
+        progress.needsTargetSelection == true ? nil : backupPrompts.first { $0.volumeID == selectedDiskID }
+    }
 
     private func diskName(_ disk: BackupDiskStatus) -> String {
         if disks.filter({ $0.name == disk.name }).count > 1 {
@@ -326,7 +341,35 @@ final class AppModel {
 
     func sync() {
         guard canSync, let id = job?.id else { return }
+        if progress.needsTargetSelection == true && selectedDiskConnected { offerRestartGuide(); return }
         Task { await coordinator.sync(id) }
+    }
+
+    func openBackupGuide() {
+        if job?.restoreOnly == false, progress.needsTargetSelection == true, selectedDiskConnected { offerRestartGuide() }
+        else { setup = .guide }
+    }
+
+    func offerRestartGuide() {
+        guard !busy, let job, !job.restoreOnly, progress.needsTargetSelection == true,
+              let mount = selectedDisk?.mount else { return }
+        guideRestart = GuideRestart(job: job.id, volumeID: job.volumeID, mount: mount)
+        offeredRestarts.insert(job.volumeID.uppercased())
+        setup = .restartGuide
+    }
+
+    func chooseBackupLocation() {
+        guard !busy, let id = job?.id, let mount = selectedDisk?.mount else { return }
+        Task {
+            guard let folder = await chooseFolder(title: "选择含有原备份记录的文件夹", prompt: "验证原备份",
+                                                  startingAt: mount),
+                  let root = await chooseFolder(title: "授权同一硬盘的根目录，以访问备份记录", prompt: "授权",
+                                                startingAt: mount) else { return }
+            do {
+                let job = try await coordinator.repairTarget(id, folder: folder, volumeRoot: root, startFresh: false)
+                updateSelection(await coordinator.presentation, selecting: job.id)
+            } catch { self.error = error.localizedDescription }
+        }
     }
 
     func verify() {
@@ -531,8 +574,8 @@ struct MenuControls: View {
 
     var body: some View {
         Text(model.menuStatus)
-        if model.displayedProgress.state == .syncing && model.displayedProgress.planned > 0 {
-            Text(backupTiming(model.displayedProgress))
+        if [.syncing, .savingPoint].contains(model.displayedProgress.state) {
+            Text(backupTiming(model.displayedProgress, following: model.followingSeconds))
         }
         if let job = model.job {
             Text("\(model.selectedDiskName ?? job.volumeName) · \(job.format.name)")
@@ -564,7 +607,7 @@ struct MenuControls: View {
         Button("安全推出", action: model.eject).disabled(!model.canEject)
         Button("新手引导…") {
             openWindow(id: "main")
-            model.setup = .guide
+            model.openBackupGuide()
             NSApp.activate()
         }
         .disabled(model.busy)

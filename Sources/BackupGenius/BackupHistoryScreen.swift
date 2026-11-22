@@ -19,8 +19,9 @@ struct HistoryScreen: View {
             }
             .labelsHidden()
             .pickerStyle(.segmented)
-            .frame(maxWidth: 360)
-            .padding(10)
+            .frame(maxWidth: 340)
+            .frame(maxWidth: .infinity)
+            .padding(14)
             Divider()
             Group {
                 switch section {
@@ -30,7 +31,13 @@ struct HistoryScreen: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .id(section)
+            .clipped()
+            .transition(.opacity.combined(with: .move(edge: .bottom)))
         }
+        .cardSurface()
+        .padding(CardMetrics.spacing)
+        .animation(.cardSpring, value: section)
     }
 }
 
@@ -119,26 +126,31 @@ private struct BackupRunsScreen: View {
     }
 
     private var runsTable: some View {
-        Table(model.backupRuns, selection: $selection) {
-            TableColumn("备份时间") { run in
+        List(model.backupRuns, selection: $selection) { run in
+            VStack(alignment: .leading, spacing: 4) {
                 Text(run.started.formatted(date: .abbreviated, time: .standard))
+                    .font(.callout)
                     .monospacedDigit()
-            }
-            .width(min: 165, ideal: 207)
-            TableColumn("结果") { run in
-                switch run.outcome {
-                case .completed: Label("已完成", systemImage: "checkmark.circle")
-                case .needsAttention: Label("\(run.issueCount) 项待处理", systemImage: "exclamationmark.circle")
-                case .interrupted: Label("中断", systemImage: "pause.circle")
-                case .unconfirmed: Label("未记录完成", systemImage: "clock")
+                HStack(spacing: 8) {
+                    switch run.outcome {
+                    case .completed: Label("已完成", systemImage: "checkmark.circle")
+                    case .needsAttention: Label("\(run.issueCount) 项待处理", systemImage: "exclamationmark.circle")
+                    case .interrupted: Label("中断", systemImage: "pause.circle")
+                    case .unconfirmed: Label("未记录完成", systemImage: "clock")
+                    }
+                    Text("新增 \(run.added.formatted()) · 修改 \(run.updated.formatted())")
+                        .monospacedDigit()
                 }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
             }
-            .width(min: 100, ideal: 140)
-            TableColumn("新增") { run in Text(run.added.formatted()).monospacedDigit() }
-                .width(min: 55, ideal: 66)
-            TableColumn("修改") { run in Text(run.updated.formatted()).monospacedDigit() }
-                .width(min: 55, ideal: 66)
+            .padding(.vertical, 5)
+            .tag(run.id)
+            .accessibilityElement(children: .combine)
         }
+        .listStyle(.inset)
+        .animation(.cardSpring, value: model.backupRuns.map(\.id))
         .accessibilityLabel("备份轮次")
     }
 
@@ -167,18 +179,26 @@ private struct BackupRunsScreen: View {
                         .padding(8)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    Table(result.items) {
-                        TableColumn("类型") { item in Label(item.kind.title, systemImage: item.kind.symbol) }
-                            .width(min: 75, ideal: 90, max: 120)
-                        TableColumn("文件") { item in
-                            Text(item.path).lineLimit(1).truncationMode(.middle).help(item.path)
+                    List(result.items) { item in
+                        HStack(spacing: 10) {
+                            Image(systemName: item.kind.symbol)
+                                .foregroundStyle(.tint)
+                                .frame(width: 20)
+                            Text(item.path)
+                                .font(.callout)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .help(item.path)
+                            Spacer(minLength: 0)
+                            Text(byteCount(item.bytes))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
                         }
-                        .width(min: 96, ideal: 270)
-                        TableColumn("写入") { item in
-                            Text(byteCount(item.bytes)).monospacedDigit()
-                        }
-                        .width(min: 60, ideal: 82, max: 115)
+                        .padding(.vertical, 3)
+                        .accessibilityElement(children: .combine)
                     }
+                    .listStyle(.inset)
+                    .animation(.cardSpring, value: result.items.map(\.id))
                 }
             } else {
                 ProgressView("正在读取备份记录…").frame(maxWidth: .infinity, maxHeight: .infinity)

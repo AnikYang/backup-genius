@@ -114,7 +114,8 @@ final class RestorePointStore {
     }
 
     @discardableResult
-    func capture(catalog: Catalog, now: Date = .now, shouldStop: () -> Bool = { false }, onRead: (Int) -> Void, onWrite: (Int) -> Void) throws -> RestorePoint {
+    func capture(catalog: Catalog, now: Date = .now, shouldStop: () -> Bool = { false }, beginEntry: (String) -> Void = { _ in }, endEntry: () -> Void = {},
+                 onRead: (Int) -> Void, onWrite: (Int) -> Void) throws -> RestorePoint {
         try tree.mkdir(pointsRoot, existing: true)
         for dir in ["records", "segments", "packs", "clones"] { try tree.mkdir("\(pointsRoot)/\(dir)", existing: true) }
         if shouldStop() { throw BackupError.paused }
@@ -152,6 +153,8 @@ final class RestorePointStore {
         }
         try catalog.visitFiles { record in
             if shouldStop() { throw BackupError.paused }
+            beginEntry(record.path)
+            defer { endEntry() }
             try userPath(record.path)
             seen.insert(record.path)
             if record.source.kind != .directory { count += 1 }
@@ -198,6 +201,8 @@ final class RestorePointStore {
             if changes.count >= IOProfile.batchSize { try flushSegment() }
         }
         for path in entries.keys.sorted() where !seen.contains(path) {
+            beginEntry(path)
+            defer { endEntry() }
             changes.append(PointEntry(path: path))
             if changes.count >= IOProfile.batchSize { try flushSegment() }
         }

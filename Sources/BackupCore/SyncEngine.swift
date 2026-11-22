@@ -10,6 +10,7 @@ public struct BackupPresentation: Sendable {
 }
 
 private struct Subscribers {
+    var meter: TransferProgress?
     var latest = BackupPresentation(job: nil, volume: nil, progress: SyncProgress(), organizedStorage: false, sourceDevice: nil)
     var streams: [UUID: AsyncStream<SyncProgress>.Continuation] = [:]
 }
@@ -152,9 +153,10 @@ public final class SyncEngine: @unchecked Sendable {
         publishedLock.withLock {
             guard force || now - lastPublished >= 0.2 else { return }
             var current = progress
-            if (current.state == .syncing || current.state == .savingPoint), subscribers.latest.progress.state == current.state {
+            if let meter = subscribers.meter, current.state == .syncing || current.state == .savingPoint {
                 current.writeBytesPerSecond = subscribers.latest.progress.writeBytesPerSecond
                 current.estimatedSecondsRemaining = subscribers.latest.progress.estimatedSecondsRemaining
+                meter.sample(at: now, progress: &current)
             }
             let snapshot = BackupPresentation(job: job, volume: repository?.volume, progress: current,
                                               organizedStorage: repository?.tree.controlTree != nil, sourceDevice: sourceDevice?.1)
@@ -168,6 +170,7 @@ public final class SyncEngine: @unchecked Sendable {
         let timer = DispatchSource.makeTimerSource(queue: transferQueue)
         timer.schedule(deadline: .now() + .milliseconds(400), repeating: .milliseconds(400), leeway: .milliseconds(50))
         timer.setEventHandler { [weak self] in self?.sampleTransferProgress(meter) }
+        publishedLock.withLock { subscribers.meter = meter }
         transferTimer = timer
         timer.resume()
     }
@@ -578,14 +581,28 @@ public final class SyncEngine: @unchecked Sendable {
             if !candidates.contains(resolved) { candidates.append(resolved) }
         }
         var errorAtKnownLocation: Error?
+        var accessError: Error?
         for candidate in candidates {
-            guard let tree = try? Tree(candidate),
-                  let volume = try? inspect(candidate),
+            let tree: Tree
+            do { tree = try Tree(candidate) }
+            catch BackupError.io(_, _, let code) where code == ENOENT || code == ENOTDIR { continue }
+            catch { accessError = error; continue }
+            guard let volume = try? inspect(candidate),
                   job.volumeID.isEmpty || job.volumeID.caseInsensitiveCompare(volume.identifier) == .orderedSame,
                   job.format == volume.format,
+                  let relative = try? VolumeLocation(tree.root).relative(tree.url),
+                  Self.isBackupFolder(relative) || (relative.isEmpty && job.targetRelativePath.isEmpty),
                   (try? validateVolume(volume)) != nil else { continue }
             do {
-                guard try Repository.jobID(tree, volume: volume) == job.id else { continue }
+                guard try Repository.jobID(tree, volume: volume) == job.id else {
+                    if relative == job.targetRelativePath { accessError = BackupError.message("原目录的配置属于另一份备份，请检查备份位置。") }
+                    continue
+                }
+                if let diskAccess, try tree.entry(identityName) != nil {
+                    try withExtendedLifetime(diskAccess) {
+                        _ = try Repository.locatedTree(tree, volume: volume, disk: Tree(volume.mount.resolvingSymlinksInPath()))
+                    }
+                }
                 if primary.url.resolvingSymlinksInPath() == candidate || targetScope == nil {
                     targetScope = primary
                 }
@@ -594,13 +611,125 @@ public final class SyncEngine: @unchecked Sendable {
                 }
                 return (tree, volume)
             } catch {
+                if case BackupError.io(_, _, let code) = error {
+                    if code != ENOENT && code != ENOTDIR { accessError = error }
+                } else if relative == job.targetRelativePath {
+                    accessError = error
+                }
                 if candidate.path == candidates.first?.path { errorAtKnownLocation = error }
             }
         }
-        if let errorAtKnownLocation, !job.volumeID.isEmpty {
-            throw BackupError.message("找不到此任务的备份记录：\(errorAtKnownLocation.localizedDescription)")
+        guard !job.volumeID.isEmpty else { return nil }
+        if let accessError { throw accessError }
+        let detail = errorAtKnownLocation.map { "（\($0.localizedDescription)）" } ?? ""
+        throw BackupError.targetUnavailable("硬盘已连接，但无法打开原备份文件夹「\(job.targetRelativePath)」或验证其任务记录\(detail)。若原目录或配置已丢失，可以通过新手引导把这块盘重新设为备份盘。")
+    }
+
+    private static func isBackupFolder(_ path: String) -> Bool {
+        guard !path.isEmpty else { return false }
+        let reserved = [".trashes", ".trash", "$recycle.bin", controlName, storageName]
+        return !path.split(separator: "/").contains { reserved.contains($0.lowercased()) }
+    }
+
+    func probeStandaloneRegistration() async {
+        _ = try? await perform { engine in
+            guard let job = engine.job, job.setID == nil, engine.repository == nil else { return }
+            do {
+                if try engine.findTarget(job) != nil, engine.progress.needsTargetSelection == true {
+                    engine.progress.needsTargetSelection = nil
+                    engine.progress.message = nil
+                    engine.progress.state = .disconnected
+                    engine.publish()
+                }
+            } catch { engine.fail(error) }
         }
-        return nil
+    }
+
+    func confirmStandaloneMissing(_ id: UUID) async throws {
+        try await perform { engine in
+            guard let job = engine.job, job.id == id, job.setID == nil else { throw BackupError.message("原任务已改变") }
+            do {
+                if try engine.findTarget(job) != nil { throw BackupError.message("原备份已重新出现，请先验证原备份位置。") }
+                throw BackupError.disconnected
+            } catch BackupError.targetUnavailable { return }
+        }
+    }
+
+    func retireStandalone(_ id: UUID, volumeID: String) async throws {
+        try await perform { engine in
+            guard let job = engine.job, job.id == id else { return }
+            guard job.setID == nil, job.volumeID.caseInsensitiveCompare(volumeID) == .orderedSame else {
+                throw BackupError.message("原任务已改变")
+            }
+            try FileManager.default.moveItem(at: engine.configURL,
+                to: engine.storage.appending(path: "retired-\(id).\(UUID()).json"))
+            engine.scheduled?.cancel()
+            engine.stopMaintenance()
+            engine.sourceMonitor = nil; engine.targetMonitor = nil
+            engine.repository = nil; engine.catalog = nil; engine.takeover = nil
+            engine.sourceScope = nil; engine.targetScope = nil; engine.storageScope = nil
+            engine.job = nil; engine.progress = SyncProgress()
+            engine.publish()
+        }
+    }
+
+    func repairTarget(_ id: UUID, folder: URL, volumeRoot: URL, startFresh: Bool) async throws -> BackupJob {
+        try await perform { engine in
+            guard var job = engine.job, job.id == id, job.setID == nil, engine.repository == nil,
+                  engine.progress.needsTargetSelection == true else { throw BackupError.message("任务状态已改变，请重新检查备份位置。") }
+            let access = Scope(folder), root = Scope(volumeRoot)
+            return try withExtendedLifetime((access, root)) {
+                let tree = try Tree(access.url.resolvingSymlinksInPath()), volume = try engine.inspect(tree.url)
+                try engine.validateVolume(volume)
+                let disk = try engine.selectedVolume(root, for: volume, target: tree)
+                let relative = try VolumeLocation(tree.root).relative(tree.url)
+                guard !job.volumeID.isEmpty, volume.identifier.caseInsensitiveCompare(job.volumeID) == .orderedSame,
+                      volume.format == job.format, Self.isBackupFolder(relative) else {
+                    throw BackupError.message("请选择原备份硬盘内的普通文件夹。")
+                }
+                let targetBookmark = engine.bookmark(folder, readOnly: false)
+                let storageBookmark = try engine.bookmarkForStorage(root)
+                guard engine.allowInternal || targetBookmark != nil else { throw BackupError.message("无法保存所选文件夹的访问授权。") }
+                if startFresh {
+                    guard !job.restoreOnly, try tree.names(in: "").allSatisfy({ $0 == ".DS_Store" }) else {
+                        throw BackupError.message("重新备份需要空文件夹，所选位置未作改动。")
+                    }
+                    var ancestor = pathParent(relative)
+                    while !ancestor.isEmpty {
+                        let parent = try disk.subtree(ancestor)
+                        guard try parent.entry(identityName) == nil, try parent.entry(controlName) == nil else {
+                            throw BackupError.message("请选择其他备份目录之外的空文件夹。")
+                        }
+                        ancestor = pathParent(ancestor)
+                    }
+                    let source = try engine.sourceTree(job)
+                    try engine.validateFolders(source.url, tree.url)
+                    let marker = try Repository.enroll(tree, volume: volume, sourceIdentity: job.sourceIdentity,
+                                                       source: source.url, host: engine.host, disk: disk, requireNew: true)
+                    let fresh = BackupJob(id: marker.job, source: source.url, target: tree.url, volumeID: volume.identifier,
+                                          volumeName: volume.name, format: volume.format, sourceBookmark: job.sourceBookmark,
+                                          targetBookmark: targetBookmark, sourceIdentity: job.sourceIdentity, targetRelativePath: relative,
+                                          automatic: job.automatic, restoreOnly: false, reuseMatchingFiles: job.reuseMatchingFiles,
+                                          existingFiles: job.existingFiles, ejectAfterBackup: job.ejectAfterBackup, storageBookmark: storageBookmark)
+                    try engine.activate(fresh, sourceAccess: engine.sourceScope, targetAccess: access, storageAccess: root)
+                    return fresh
+                }
+                if !job.restoreOnly { try engine.validateFolders(try engine.sourceTree(job).url, tree.url) }
+                guard let catalog = engine.catalog else { throw BackupError.message("任务索引尚未打开，请重新打开任务。") }
+                try Repository.confirmRelink(tree, on: disk, volume: volume, job: job, catalog: catalog, host: engine.host)
+                job.target = tree.url
+                job.targetRelativePath = relative
+                job.targetBookmark = targetBookmark
+                job.storageBookmark = storageBookmark
+                try catalog.set("target.relinkedVerify", "1")
+                try JSONEncoder().encode(job).write(to: engine.configURL, options: .atomic)
+                engine.job = job
+                engine.targetScope = access
+                engine.storageScope = root
+                do { try engine.refresh() } catch { engine.fail(error); throw error }
+                return job
+            }
+        }
     }
 
     private func updateTargetLocation(_ job: BackupJob, tree: Tree, volume: VolumeInfo) throws {
@@ -608,6 +737,7 @@ public final class SyncEngine: @unchecked Sendable {
               (job.volumeID.isEmpty && !volume.identifier.isEmpty) else { return }
         var updated = job
         updated.target = tree.url
+        updated.targetRelativePath = try VolumeLocation(tree.root).relative(tree.url)
         updated.volumeName = volume.name
         if updated.volumeID.isEmpty { updated.volumeID = volume.identifier }
         updated.targetBookmark = bookmark(tree.url, readOnly: false) ?? job.targetBookmark
@@ -634,6 +764,7 @@ public final class SyncEngine: @unchecked Sendable {
         }
         suppressConnection = false
         if !available {
+            progress.needsTargetSelection = nil
             try? persistEvents(flush: false)
             stopMaintenance()
             repository = nil
@@ -659,7 +790,9 @@ public final class SyncEngine: @unchecked Sendable {
     private func refresh(updateVolume: Bool = false) throws -> Bool {
         guard ejectionTask == nil, !suppressConnection else { return false }
         guard let job, let catalog else { publish(); return false }
-        if let repository, (try? repository.tree.checkRoot()) != nil {
+        if let repository, (try? repository.tree.checkRoot()) != nil,
+           job.setID != nil || ((try? Repository.jobID(Tree(repository.tree.url), volume: repository.volume)) == job.id &&
+                                (try? Repository.marker(repository.tree, volume: repository.volume).job) == job.id) {
             if updateVolume, let volume = try? inspect(repository.tree.url) {
                 try updateTargetLocation(job, tree: repository.tree, volume: volume)
                 repository.updateVolume(volume)
@@ -712,6 +845,7 @@ public final class SyncEngine: @unchecked Sendable {
             progress.trackedFiles = try catalog.fileCount()
             progress.lastRunID = try catalog.latestRunID()
             progress.state = try requiresTakeover(next, job: job) ? .takeoverRequired : (isPaused ? .paused : .ready)
+            progress.needsTargetSelection = nil
             progress.message = nil
             startMaintenance()
             publish()
@@ -1084,6 +1218,10 @@ public final class SyncEngine: @unchecked Sendable {
 
     public func activity() async throws -> [Activity] { try await perform { try $0.catalog?.activities() ?? [] } }
     public func history() async throws -> [HistoryItem] { try await perform { try $0.catalog?.versions().map(\.item) ?? [] } }
+    func typicalRunDuration() async -> Double? {
+        try? await perform { try $0.catalog?.typicalRunDuration() }
+    }
+
     public func backupRuns() async throws -> [BackupRun] { try await perform { try $0.catalog?.backupRuns() ?? [] } }
 
     public func restorePoints() async throws -> [RestorePoint] {
@@ -1253,6 +1391,8 @@ public final class SyncEngine: @unchecked Sendable {
     }
 
     private func fail(_ error: Error) {
+        if case BackupError.targetUnavailable = error { progress.needsTargetSelection = true }
+        else { progress.needsTargetSelection = nil }
         if case BackupError.paused = error {
             progress.state = .paused
             progress.message = nil
@@ -1285,13 +1425,15 @@ public final class SyncEngine: @unchecked Sendable {
         try repository.catalog.set("lastPrune", String(now.timeIntervalSinceReferenceDate))
     }
 
-    private func run(verify: Bool) throws -> SyncProgress {
+    private func run(verify requestedVerification: Bool) throws -> SyncProgress {
         guard !isPaused else { throw BackupError.paused }
         guard ejectionTask == nil else { throw BackupError.message("正在推出硬盘，请稍候") }
         try load()
         try refresh()
         guard let job, !job.restoreOnly else { throw BackupError.message("请先设置备份任务") }
         guard let repository, let scratch, let catalog else { throw BackupError.disconnected }
+        let verificationAfterRelink = try catalog.get("target.relinkedVerify") == "1"
+        let verify = requestedVerification || verificationAfterRelink
         if try requiresTakeover(repository, job: job) {
             progress.state = .takeoverRequired
             publish()
@@ -1343,12 +1485,15 @@ public final class SyncEngine: @unchecked Sendable {
         progress.currentPath = plan.waves.first?.first?.path
         publish()
 
-        let meter = TransferProgress(total: plan.estimatedWork, at: ProcessInfo.processInfo.systemUptime)
+        let pointBudget = plan.waves.lazy.flatMap { $0 }.reduce(0) { $0 + $1.pointWork(clones: repository.rich) }
+        var pointEntries: [String: Double] = [:]
+        let meter = TransferProgress(total: plan.estimatedWork + pointBudget, at: ProcessInfo.processInfo.systemUptime)
         if progress.planned > 0 { startTransferProgress(meter) }
         defer {
             transferTimer?.cancel()
             transferTimer = nil
             transferQueue.sync {}
+            publishedLock.withLock { subscribers.meter = nil }
         }
         var problems = plan.problems
         var targetRetry = Set<String>()
@@ -1361,7 +1506,7 @@ public final class SyncEngine: @unchecked Sendable {
                 progress.currentPath = items.first?.path
                 meter.beginBatch(items.reduce(0) { $0 + $1.estimatedWork })
                 try runBatch(items, run: run, transfer: transfer, repository: repository, meter: meter,
-                             problems: &problems, targetRetry: &targetRetry)
+                             problems: &problems, targetRetry: &targetRetry, pointEntries: &pointEntries)
                 meter.finishBatch()
                 progress.processed += items.count
                 publish(force: false)
@@ -1388,13 +1533,22 @@ public final class SyncEngine: @unchecked Sendable {
             publish()
             let points = try RestorePointStore(repository, fault: interruption)
             do {
-                try points.capture(catalog: catalog, shouldStop: { self.isPaused },
+                var timingEntry = false
+                try points.capture(catalog: catalog, shouldStop: { self.isPaused }, beginEntry: { path in
+                    if let cost = pointEntries.removeValue(forKey: path) {
+                        meter.beginBatch(cost)
+                        timingEntry = true
+                    }
+                }, endEntry: {
+                    if timingEntry { meter.finishBatch(); timingEntry = false }
+                },
                                    onRead: { progress.targetReadBytes += Int64($0); meter.record(read: $0) },
                                    onWrite: { progress.historyWrittenBytes += Int64($0); meter.record(written: $0); publish(force: false) })
             } catch BackupError.unstable(let path) {
                 try catalog.recordChanges(Changes(paths: [path: flagModified]), side: "target")
                 throw BackupError.unstable(path)
             }
+            meter.finishPlan()
             if now.timeIntervalSince(try date("points.lastPrune", catalog: catalog) ?? .distantPast) >= 86400 {
                 try points.prune()
                 try catalog.set("points.lastPrune", String(now.timeIntervalSinceReferenceDate))
@@ -1409,6 +1563,7 @@ public final class SyncEngine: @unchecked Sendable {
         if success { try catalog.set("lastSuccess", String(now.timeIntervalSinceReferenceDate)) }
         try catalog.finishRun(run.id, outcome: success ? .completed : .needsAttention, at: .now, issues: problems.count)
         finishedRun = true
+        if success && verificationAfterRelink { try catalog.set("target.relinkedVerify", "0") }
         progress.lastRunID = run.id
         progress.issueCount = problems.count
         progress.lastSuccess = success ? now : lastSuccess
@@ -1431,7 +1586,7 @@ public final class SyncEngine: @unchecked Sendable {
     }
 
     private func runBatch(_ items: [Work], run: BackupRunTag, transfer: Transfer, repository: Repository, meter: TransferProgress,
-                          problems: inout [String: String], targetRetry: inout Set<String>) throws {
+                          problems: inout [String: String], targetRetry: inout Set<String>, pointEntries: inout [String: Double]) throws {
         let results = PreparationResults(count: items.count)
         let workers = min(items.count, transfer.profile.workers)
         DispatchQueue.concurrentPerform(iterations: workers) { worker in
@@ -1467,10 +1622,15 @@ public final class SyncEngine: @unchecked Sendable {
                 progress.sourceReadRequests += prepared.sourceReadRequests
                 progress.targetReadRequests += prepared.targetReadRequests
                 progress.latestWriteRequests += prepared.latestWriteRequests
+                let budget = item.pointWork(clones: repository.rich)
                 guard var edit = prepared.edit else {
+                    meter.omit(budget)
                     if item.stamp?.kind == .regular || item.stamp?.kind == .symlink { progress.skipped += 1 }
                     continue
                 }
+                let cost = edit.method == .attributes ? Double(blockSize) : budget
+                pointEntries[edit.path, default: 0] += cost
+                if cost < budget { meter.omit(budget - cost) }
                 if prepared.archive {
                     edit.archive = try repository.archive(edit, old: item.old, knownHashes: prepared.oldHashes, writer: writer) {
                         progress.targetReadBytes += Int64($0)

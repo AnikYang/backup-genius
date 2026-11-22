@@ -19,6 +19,7 @@ public struct BackupDiskStatus: Identifiable, Sendable {
 public struct CoordinatorPresentation: Sendable {
     public let folders: [BackupFolderStatus]
     public let disks: [BackupDiskStatus]
+    public let followingSeconds: Double?
     public let running: UUID?
     public let busy: Bool
     public let diskProgress: [String: SyncProgress]
@@ -46,13 +47,21 @@ public actor BackupCoordinator {
         var jobs: [UUID]
     }
 
+    private struct Replacement: Codable {
+        let job: UUID
+        let set: UUID?
+        let volumeID: String
+    }
+
     private struct PendingSetup: Codable {
+        var replacing: Replacement? = nil
         let binding: Binding
         let revision: Int64
         let jobs: [BackupJob]
     }
 
     private struct Draft {
+        let replacing: Replacement?
         let preview: BackupSetupPreview
         let access: Scope
         let current: BackupSet?
@@ -81,10 +90,11 @@ public actor BackupCoordinator {
     private var sets: [UUID: BackupSet] = [:]
     private var stores: [UUID: BackupSetStore] = [:]
     private var engines: [UUID: SyncEngine] = [:]
-    private var observers: [Task<Void, Never>] = []
+    private var observers: [ObjectIdentifier: Task<Void, Never>] = [:]
     private var continuations: [UUID: AsyncStream<CoordinatorPresentation>.Continuation] = [:]
     private var draft: Draft?
     private var busy = false
+    private var followingSeconds: Double?
     private var running: UUID?
     private var paused = false
     private var refreshRequested = false
@@ -92,7 +102,7 @@ public actor BackupCoordinator {
     private var disconnectedDisks = Set<String>()
     private var waiters: [CheckedContinuation<Void, Never>] = []
     private var automatic: [UUID: Bool] = [:]
-    private var confirmed = Set<String>()
+    private var confirmed: [String: Bool] = [:]
     private var connections: [String: Connection] = [:]
     private var askOnConnect = true
     private var automaticTask: Task<Void, Never>?
@@ -183,7 +193,7 @@ public actor BackupCoordinator {
         }
         let prompts = connections.compactMap { disk, connection -> BackupPrompt? in
             guard case let .waiting(token) = connection.decision else { return nil }
-            let count = writableFolders(folders, on: disk).count
+            let count = writableFolders(folders, on: disk).filter { $0.snapshot.progress.needsTargetSelection != true }.count
             guard count > 0 else { return nil }
             return BackupPrompt(id: token, volumeID: disk, volumeName: connection.mount.lastPathComponent, folderCount: count)
         }.sorted { ($0.volumeName, $0.id.uuidString) < ($1.volumeName, $1.id.uuidString) }
@@ -197,7 +207,7 @@ public actor BackupCoordinator {
             let comparison = lhs.name.localizedStandardCompare(rhs.name)
             return comparison == .orderedSame ? lhs.id < rhs.id : comparison == .orderedAscending
         }
-        return CoordinatorPresentation(folders: folders, disks: disks, running: running, busy: busy,
+        return CoordinatorPresentation(folders: folders, disks: disks, followingSeconds: followingSeconds, running: running, busy: busy,
                                        diskProgress: diskProgress, media: media, askOnConnect: askOnConnect,
                                        backupPrompts: prompts, connectedDisks: Set(disks.filter(\.isConnected).map(\.id)))
     }
@@ -214,12 +224,12 @@ public actor BackupCoordinator {
     private func removeObserver(_ id: UUID) { continuations.removeValue(forKey: id) }
 
     private func observe(_ engine: SyncEngine) {
-        observers.append(Task { [weak self] in
+        observers[ObjectIdentifier(engine)] = Task { [weak self] in
             for await _ in engine.updates() {
                 guard let self else { return }
                 await self.queuePublication()
             }
-        })
+        }
     }
 
     private func queuePublication() {
@@ -270,7 +280,7 @@ public actor BackupCoordinator {
         try JSONEncoder().encode(value).write(to: url, options: .atomic)
     }
 
-    private func finalize(_ pending: PendingSetup, set: BackupSet) throws {
+    private func finalize(_ pending: PendingSetup, set: BackupSet) async throws {
         guard set.id == pending.binding.id, set.revision >= pending.revision,
               Set(pending.binding.jobs).isSubset(of: Set(set.mappings.map(\.job))) else {
             throw BackupError.message("磁盘上的映射与待保存的任务不符")
@@ -283,6 +293,32 @@ public actor BackupCoordinator {
         try save(pending.binding, to: local(set.id).appending(path: "set.json"))
         bindings[set.id] = pending.binding
         sets[set.id] = set
+        if let old = pending.replacing {
+            guard old.volumeID.caseInsensitiveCompare(pending.binding.volumeID) == .orderedSame,
+                  old.set != set.id else { throw BackupError.message("重新设置的任务与硬盘不匹配") }
+            if let id = old.set {
+                if let binding = bindings[id] {
+                    guard binding.volumeID.caseInsensitiveCompare(old.volumeID) == .orderedSame,
+                          binding.jobs.contains(old.job) else { throw BackupError.message("原任务已改变") }
+                    let active = local(id).appending(path: "set.json")
+                    if FileManager.default.fileExists(atPath: active.path) {
+                        try FileManager.default.moveItem(at: active, to: local(id).appending(path: "retired-set.json"))
+                    }
+                    for job in binding.jobs {
+                        automatic[job] = nil
+                        if let engine = engines.removeValue(forKey: job) {
+                            observers.removeValue(forKey: ObjectIdentifier(engine))?.cancel()
+                            await engine.finishAndClose()
+                        }
+                    }
+                    bindings[id] = nil; sets[id] = nil; stores[id] = nil
+                }
+            } else {
+                automatic[old.job] = nil
+                try await legacy.retireStandalone(old.job, volumeID: old.volumeID)
+            }
+            diskProgress[old.volumeID.uppercased()] = nil
+        }
         if FileManager.default.fileExists(atPath: pendingURL(set.id).path) {
             try FileManager.default.removeItem(at: pendingURL(set.id))
         }
@@ -360,6 +396,8 @@ public actor BackupCoordinator {
                 if ejectedVolumes[disk] == nil, job.restoreOnly || connections[disk]?.decision == .allowed {
                     await legacy.refreshConnection()
                     if !job.restoreOnly && isNew { enqueue(job.id, verify: false) }
+                } else if ejectedVolumes[disk] == nil {
+                    await legacy.probeStandaloneRegistration()
                 }
             } else {
                 ejectedVolumes[disk] = nil
@@ -381,8 +419,11 @@ public actor BackupCoordinator {
         throw failure ?? BackupError.disconnected
     }
 
+    private static let missingSet = BackupError.targetUnavailable("已认出这块硬盘，但找不到 BackupGenius 主目录的配置文件。可以通过新手引导重新设置备份。")
+
     private func reconnect() async {
         for binding in Array(bindings.values) {
+            guard bindings[binding.id] != nil else { continue }
             let id = binding.id, volumeID = binding.volumeID.uppercased()
             let mounts = VolumeInfo.matchingMounts(binding.volumeID, format: sets[id]?.format)
             guard let mount = mounts.first else {
@@ -398,7 +439,25 @@ public actor BackupCoordinator {
             }
             if writable {
                 considerConnection(volumeID, mount: mount)
-                guard connections[volumeID]?.decision == .allowed else { continue }
+                if connections[volumeID]?.decision != .allowed {
+                    do {
+                        let (access, volume) = try resolve(binding, mounts: mounts)
+                        let absent = try withExtendedLifetime(access) {
+                            let disk = try Tree(volume.mount.resolvingSymlinksInPath())
+                            return try disk.entry(BackupSetStore.marker) == nil && disk.entry(BackupSetStore.pending) == nil
+                        }
+                        for job in binding.jobs {
+                            if absent {
+                                await engines[job]?.report(Self.missingSet)
+                            } else if engines[job]?.presentation.progress.needsTargetSelection == true {
+                                await engines[job]?.refreshConnection(available: false)
+                            }
+                        }
+                    } catch {
+                        for job in binding.jobs { await engines[job]?.report(error) }
+                    }
+                    continue
+                }
             }
             if let old = stores[id], (try? old.disk.checkRoot()) == nil { stores[id] = nil }
             do {
@@ -406,16 +465,17 @@ public actor BackupCoordinator {
                 let alreadyOpen = stores[id] != nil
                 let store = try stores[id] ?? BackupSetStore(access, volume: volume, interrupt: interrupt)
                 store.volume = volume
-                guard let set = try store.recover(), set.id == id else {
+                guard let set = try store.recover() else {
                     if try loadPending(id) != nil, !FileManager.default.fileExists(atPath: local(id).appending(path: "set.json").path) {
                         try FileManager.default.removeItem(at: pendingURL(id))
                         bindings[id] = nil
                         continue
                     }
-                    throw BackupError.message("找不到此硬盘上的备份集合")
+                    throw Self.missingSet
                 }
+                guard set.id == id else { throw BackupError.message("这块硬盘上的配置属于另一份备份，请打开已有备份。") }
                 if let pending = try loadPending(id) {
-                    if set.revision >= pending.revision { try finalize(pending, set: set) }
+                    if set.revision >= pending.revision { try await finalize(pending, set: set) }
                     else { try FileManager.default.removeItem(at: pendingURL(id)) }
                 }
                 stores[id] = store
@@ -423,7 +483,10 @@ public actor BackupCoordinator {
                 if !alreadyOpen { for job in set.mappings where job.enabled { enqueue(job.job, verify: false) } }
             } catch {
                 stores[id] = nil
-                for job in binding.jobs { await engines[job]?.report(error) }
+                for job in binding.jobs {
+                    try? await engines[job]?.bindMember(to: nil, relative: nil)
+                    await engines[job]?.report(error)
+                }
             }
         }
     }
@@ -435,7 +498,7 @@ public actor BackupCoordinator {
             binding.mount = store.volume.mount
             binding.jobs.append(contentsOf: missing.map(\.job))
             let jobs = missing.map { makeJob($0, in: set, binding: binding, volume: store.volume, source: nil, automatic: false, eject: false) }
-            try finalize(PendingSetup(binding: binding, revision: set.revision, jobs: jobs), set: set)
+            try await finalize(PendingSetup(binding: binding, revision: set.revision, jobs: jobs), set: set)
         }
         await loadEngines(binding)
         for mapping in set.mappings {
@@ -444,12 +507,28 @@ public actor BackupCoordinator {
         publish()
     }
 
-    public func previewSetup(volumeRoot: URL, sources: [URL]) throws -> BackupSetupPreview {
+    public func previewSetup(volumeRoot: URL, sources: [URL], replacing jobID: UUID? = nil) throws -> BackupSetupPreview {
         let access = Scope(volumeRoot)
         let volume = try VolumeInfo.inspect(access.url)
         try validateDisk(access, volume: volume)
         let disk = try Tree(volume.mount.resolvingSymlinksInPath())
         let existing = try BackupSetStore.read(disk, volume: volume)
+        let replacing: Replacement? = try jobID.map { id in
+            guard let status = engine(for: id)?.presentation, let job = status.job, !job.restoreOnly,
+                  status.progress.needsTargetSelection == true,
+                  job.volumeID.caseInsensitiveCompare(volume.identifier) == .orderedSame else {
+                throw BackupError.message("请选择原先登记的备份硬盘，或重新检查当前任务。")
+            }
+            let old = Replacement(job: id, set: job.setID, volumeID: volume.identifier)
+            try validateReplacement(old, disk: disk, existing: existing)
+            return old
+        }
+        if replacing == nil, folderStatuses.contains(where: {
+            $0.job.volumeID.caseInsensitiveCompare(volume.identifier) == .orderedSame &&
+            !$0.job.restoreOnly && $0.snapshot.progress.needsTargetSelection == true
+        }) {
+            throw BackupError.message("这块盘的原配置缺失。请从其备份主页选择「将此硬盘重新设为备份盘」。")
+        }
         var rows = (existing?.mappings ?? []).map { mapping in
             BackupSetupRow(id: mapping.id, source: engines[mapping.job]?.presentation.job?.source,
                            name: mapping.name, group: mapping.group, previousFolder: mapping.folder)
@@ -492,9 +571,46 @@ public actor BackupCoordinator {
             rows[index].group = group
             used.insert(key(rows[index].folder))
         }
+        if replacing != nil {
+            let reserved = Set(rows.map { key($0.name) })
+            for i in rows.indices where try disk.entry(BackupSet.target(rows[i].folder)) != nil {
+                var group = "新备份"
+                var suffix = 2
+                while try disk.entry(BackupSet.target(group)) != nil || reserved.contains(key(group)) ||
+                    rows.contains(where: { key($0.folder) == key(pathJoin(group, rows[i].name)) }) {
+                    group = "新备份 \(suffix)"
+                    suffix += 1
+                }
+                rows[i].group = group
+            }
+        }
         let preview = BackupSetupPreview(id: UUID(), volume: volume, rows: rows)
-        draft = Draft(preview: preview, access: access, current: existing, sources: selected)
+        draft = Draft(replacing: replacing, preview: preview, access: access, current: existing, sources: selected)
         return preview
+    }
+
+    private func validateReplacement(_ old: Replacement, disk: Tree, existing: BackupSet?) throws {
+        guard existing == nil, try disk.entry(BackupSetStore.pending) == nil else {
+            throw BackupError.message("硬盘上已有备份配置或待恢复的操作，请先打开已有备份。")
+        }
+        guard let job = engine(for: old.job)?.presentation.job, job.setID == old.set,
+              job.volumeID.caseInsensitiveCompare(old.volumeID) == .orderedSame else {
+            throw BackupError.message("原任务已改变，请重新打开新手引导。")
+        }
+        if job.setID == nil {
+            let path = job.targetRelativePath
+            if try disk.entry(pathJoin(path, identityName)) != nil {
+                let folder = path.isEmpty ? disk : try disk.subtree(path)
+                let volume = try VolumeInfo.inspect(disk.url)
+                guard try Repository.jobID(folder, volume: volume) == old.job,
+                      try disk.entry("\(storageName)/\(old.job.uuidString)/job.json") == nil else {
+                    throw BackupError.message("原位置仍有备份配置，请先验证原备份位置。")
+                }
+            }
+            guard try disk.entry(pathJoin(path, "\(controlName)/job.json")) == nil else {
+                throw BackupError.message("原位置仍有备份配置，请先验证原备份位置。")
+            }
+        }
     }
 
     private func overlaps(_ lhs: URL, _ rhs: URL) -> Bool {
@@ -529,7 +645,12 @@ public actor BackupCoordinator {
         var set = draft.current ?? BackupSet(format: volume.format)
         let old = set
         let store = try stores[set.id] ?? BackupSetStore(draft.access, volume: volume, interrupt: interrupt)
-        guard try store.recover() == draft.current else { throw BackupError.message("备份映射已改变，请重新预览") }
+        if let old = draft.replacing {
+            if old.set == nil { try await legacy.confirmStandaloneMissing(old.job) }
+            try validateReplacement(old, disk: store.disk, existing: store.read())
+        } else {
+            guard try store.recover() == draft.current else { throw BackupError.message("备份映射已改变，请重新预览") }
+        }
         var binding = try bindings[set.id] ?? Binding(id: set.id, volumeID: volume.identifier, mount: volume.mount,
                                                     bookmark: bookmark(draft.access, readOnly: false), jobs: [])
         var additions: [Marker] = []
@@ -553,11 +674,16 @@ public actor BackupCoordinator {
             } else if let (scope, identity) = draft.sources[row.id], let url = row.source {
                 let tree = try Tree(url)
                 guard try SyncEngine.identity(tree) == identity else { throw BackupError.message("源文件夹已移动，请重新选择") }
+                if draft.replacing != nil, try store.disk.entry(BackupSet.target(folder)) != nil {
+                    throw BackupError.message("新的备份位置已被占用，请返回上一步重新预览。")
+                }
                 let mapping = FolderMapping(id: row.id, job: UUID(), folder: folder, enabled: true)
                 set.mappings.append(mapping)
                 let source = (url, try bookmark(scope, readOnly: true), identity)
-                let job = makeJob(mapping, in: set, binding: binding, volume: volume, source: source,
+                var job = makeJob(mapping, in: set, binding: binding, volume: volume, source: source,
                                   automatic: automatic, eject: ejectAfterBackup)
+                // A foreign file can appear even after the user confirmed a vacant destination.
+                if draft.replacing != nil { job.existingFiles = .preserve }
                 additions.append(volume.format == .exfat ?
                     Marker(version: 2, job: job.id, format: .exfat, initialWriter: host, legacyGeneration: 0) :
                     Marker(version: 1, job: job.id, volume: volume.identifier, format: .apfs))
@@ -566,12 +692,12 @@ public actor BackupCoordinator {
             }
         }
         try set.validate(on: volume)
-        let pending = PendingSetup(binding: binding, revision: set.revision, jobs: jobs)
+        let pending = PendingSetup(replacing: draft.replacing, binding: binding, revision: set.revision, jobs: jobs)
         try save(pending, to: pendingURL(set.id))
         for move in moves { try await engines[move.job]?.bindMember(to: nil, relative: nil) }
         do {
             try store.apply(SetTransition(base: old.revision, next: set, additions: additions, moves: moves))
-            try finalize(pending, set: set)
+            try await finalize(pending, set: set)
         } catch {
             bindings[set.id] = bindings[set.id] ?? binding
             stores[set.id] = store
@@ -619,7 +745,7 @@ public actor BackupCoordinator {
             let binding = Binding(id: set.id, volumeID: volume.identifier, mount: volume.mount,
                                   bookmark: try bookmark(access, readOnly: false), jobs: set.mappings.map(\.job))
             let jobs = set.mappings.map { makeJob($0, in: set, binding: binding, volume: volume, source: nil, automatic: false, eject: false) }
-            try finalize(PendingSetup(binding: binding, revision: set.revision, jobs: jobs), set: set)
+            try await finalize(PendingSetup(binding: binding, revision: set.revision, jobs: jobs), set: set)
         }
         stores[set.id] = store
         try await attach(set, to: store)
@@ -672,7 +798,7 @@ public actor BackupCoordinator {
     public func respondToBackupPrompt(_ id: UUID, backup: Bool) {
         guard !closing, let disk = connections.first(where: { $0.value.decision == .waiting(id) })?.key else { return }
         connections[disk]?.decision = backup ? .allowed : .later
-        if backup { confirmed.insert(disk) }
+        if backup { confirmed[disk] = confirmed[disk] ?? false }
         publish()
         scheduleAutomatic()
     }
@@ -760,7 +886,7 @@ public actor BackupCoordinator {
 
     private func disconnect(_ disk: String) {
         connections[disk] = nil
-        confirmed.remove(disk)
+        confirmed[disk] = nil
         for folder in onDisk(disk) { automatic[folder.id] = nil }
     }
 
@@ -787,8 +913,8 @@ public actor BackupCoordinator {
     private func runAutomatic() async {
         automaticTask = nil
         guard !busy, !refreshRequested, !paused, !closing else { return }
-        if let disk = confirmed.first {
-            await runDisk(disk, verify: false, requested: nil)
+        if let (disk, verify) = confirmed.first {
+            await runDisk(disk, verify: verify, requested: nil)
             return
         }
         guard let id = automatic.keys.first,
@@ -800,8 +926,24 @@ public actor BackupCoordinator {
     }
 
     public func sync(_ id: UUID, verify: Bool = false) async {
-        guard let job = engine(for: id)?.presentation.job else { return }
-        await runDisk(job.volumeID.uppercased(), verify: verify, requested: nil)
+        guard let job = engine(for: id)?.presentation.job, !closing, !paused else { return }
+        let disk = job.volumeID.uppercased()
+        if busy || refreshRequested {
+            confirmed[disk] = verify || confirmed[disk] == true
+            return
+        }
+        await runDisk(disk, verify: verify || confirmed[disk] == true, requested: nil)
+    }
+
+    public func repairTarget(_ id: UUID, folder: URL, volumeRoot: URL, startFresh: Bool) async throws -> BackupJob {
+        try beginOperation()
+        defer { endOperation() }
+        let repaired = try await legacy.repairTarget(id, folder: folder, volumeRoot: volumeRoot, startFresh: startFresh)
+        let disk = repaired.volumeID.uppercased()
+        diskProgress[disk] = nil
+        connections[disk] = Connection(mount: volumeRoot, decision: .allowed)
+        if !repaired.restoreOnly && legacy.presentation.progress.state == .ready { confirmed[disk] = false }
+        return repaired
     }
 
     private func onDisk(_ id: String) -> [BackupFolderStatus] {
@@ -813,13 +955,17 @@ public actor BackupCoordinator {
         busy = true
         defer { endOperation() }
         if requested == nil, connections[diskID] != nil {
+            confirmed[diskID] = verify || confirmed[diskID] == true
             connections[diskID]?.decision = .allowed
             if writableFolders(folderStatuses, on: diskID).contains(where: { $0.snapshot.volume == nil }) {
                 await refreshDisks()
             }
             guard !paused, !closing, !refreshRequested else { return }
         }
-        confirmed.remove(diskID)
+        if stores.contains(where: { id, store in
+            bindings[id]?.volumeID.uppercased() == diskID && (try? store.read()) != sets[id]
+        }) { await reconnect() }
+        confirmed[diskID] = nil
         let all = onDisk(diskID).filter { !$0.job.restoreOnly && $0.mapping?.enabled != false }
         let eligible = all.filter { requested == nil || $0.job.automatic }
         if let volume = eligible.compactMap(\.snapshot.volume).first {
@@ -830,9 +976,20 @@ public actor BackupCoordinator {
         var success = true
         var ejectionRequested = false
         let begin = Date()
+        // Later folders have not been scanned. Use their own completed runs; never treat missing history as zero.
+        var suffix: Double? = 0
+        var tails: [UUID: Double] = [:]
+        for folder in eligible.reversed() {
+            tails[folder.id] = suffix
+            if folder.id != eligible.first?.id, let known = suffix {
+                suffix = await folder.engine.typicalRunDuration().map { known + $0 }
+            }
+        }
+        defer { followingSeconds = nil }
         for folder in eligible {
             if paused || closing { break }
             guard let engine = engine(for: folder.id) else { continue }
+            followingSeconds = tails[folder.id]
             running = folder.id
             diskProgress[diskID] = summary
             publish()
@@ -969,7 +1126,7 @@ public actor BackupCoordinator {
         if busy { await withCheckedContinuation { waiters.append($0) } }
         for engine in allEngines { await engine.finishAndClose() }
         stores.removeAll()
-        for observer in observers { observer.cancel() }
+        for observer in observers.values { observer.cancel() }
     }
 }
 

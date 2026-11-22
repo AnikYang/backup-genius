@@ -360,7 +360,7 @@ struct BackupCoreTests {
         await reopened.finishAndClose()
     }
 
-    @Test("A detected backup disk syncs and releases its lease before automatic ejection")
+    @Test("A reappearing backup folder syncs and releases its lease before automatic ejection")
     func autoSyncAndEjectOnConnection() async throws {
         let fixture = try Fixture(.exfat, useMountedVolume: false)
         let connected = fixture.target
@@ -383,7 +383,7 @@ struct BackupCoreTests {
                                        existingFiles: .preserve, ejectAfterBackup: true)
         try FileManager.default.moveItem(at: connected, to: detached)
         engine.volumesDidChange()
-        try await waitForProgress(engine) { $0.state == .disconnected }
+        try await waitForProgress(engine) { $0.state == .needsAttention && $0.needsTargetSelection == true }
         try await engine.setAutomatic(true)
         try FileManager.default.moveItem(at: detached, to: connected)
         engine.volumesDidChange()

@@ -264,6 +264,16 @@ final class Catalog {
         return result
     }
 
+    func typicalRunDuration() throws -> Double? {
+        var durations: [Double] = []
+        try run("SELECT finished-started FROM backup_runs WHERE outcome='completed' AND finished>started ORDER BY started DESC LIMIT 5", []) {
+            durations.append(sqlite3_column_double($0, 0))
+        }
+        guard !durations.isEmpty else { return nil }
+        durations.sort()
+        return (durations[(durations.count - 1) / 2] + durations[durations.count / 2]) / 2
+    }
+
     func backupRuns() throws -> [BackupRun] {
         var result: [BackupRun] = []
         try run("SELECT id,started,finished,outcome,added,updated,issues FROM backup_runs ORDER BY started DESC,id DESC", []) {

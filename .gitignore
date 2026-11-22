@@ -19,3 +19,4 @@ Windows/out/
 .env
 .env.*
 .backup-genius/
+.workbuddy/

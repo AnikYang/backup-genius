@@ -4,6 +4,7 @@ import BackupCore
 struct BackupGuide: View {
     @Environment(\.dismiss) private var dismiss
     let model: AppModel
+    var restart: GuideRestart? = nil
     @ViewState private var step = 0
     @ViewState private var disk: URL?
     @ViewState private var volume: VolumeInfo?
@@ -15,15 +16,52 @@ struct BackupGuide: View {
     @ViewState private var login = false
     @ViewState private var working = false
     @ViewState private var error: String?
+    @ViewState private var forward = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private let titles = ["选择备份硬盘", "确认备份主目录", "选择要备份的文件夹", "预览备份映射"]
+    private let subtitles = [
+        "备份会存放在这块外置硬盘上，下次接入时自动识别。",
+        "所有文件夹的副本统一放进硬盘上的 BackupGenius 主目录。",
+        "可以一次选择多个文件夹，同名的来源会自动分组。",
+        "确认每个来源对应的备份位置，然后立即开始第一轮备份。"
+    ]
+    private let symbols = ["externaldrive.badge.plus", "folder.badge.gearshape",
+                           "folder.badge.plus", "arrow.triangle.2.circlepath"]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Label(titles[step], systemImage: "externaldrive.badge.plus")
-                .font(.title2.weight(.semibold))
-                .padding(.horizontal, 22)
-                .padding(.top, 22)
+        VStack(spacing: 0) {
+            VStack(spacing: 14) {
+                HeroArtwork(symbol: symbols[step], size: 76)
+                    .animation(.cardSpring, value: step)
+                VStack(spacing: 7) {
+                    Text(step == 0 && restart != nil ? "重新设置备份硬盘" : titles[step])
+                        .roundedTitle()
+                        .multilineTextAlignment(.center)
+                    Text(step == 0 && restart != nil ? "已认出这块硬盘，但原备份目录或配置文件找不到了。重新选择来源并确认后，将建立新的备份；盘上已有文件会保留。" : subtitles[step])
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .lineSpacing(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: 420)
+                }
+                .id(step)
+                .transition(.opacity.combined(with: .scale(scale: 0.97)))
+                HStack(spacing: 7) {
+                    ForEach(titles.indices, id: \.self) { index in
+                        Circle()
+                            .fill(index == step ? Color.accentColor : Color.secondary.opacity(0.25))
+                            .frame(width: 6, height: 6)
+                    }
+                }
+                .padding(.top, 4)
+                .accessibilityLabel("第 \(step + 1) 步，共 \(titles.count) 步")
+            }
+            .padding(.top, 24)
+            .padding(.bottom, 16)
+            .padding(.horizontal, 24)
+
             Form {
                 switch step {
                 case 0:
@@ -32,7 +70,8 @@ struct BackupGuide: View {
                             LabeledContent(volume.name, value: "\(volume.format.name) · \(volume.device.medium.name)")
                             LabeledContent("可用空间", value: byteCount(volume.availableBytes))
                         }
-                        Button("选择已连接的硬盘…", action: pickDisk)
+                        if let restart, disk == nil { LabeledContent("已登记的硬盘", value: restart.mount.lastPathComponent) }
+                        Button(restart == nil ? "选择已连接的硬盘…" : "授权这块硬盘…", action: pickDisk)
                     }
                 case 1:
                     Section("主目录") {
@@ -67,6 +106,10 @@ struct BackupGuide: View {
                     }
                 default:
                     Section("源文件夹与备份位置") {
+                        if restart != nil {
+                            Text("新任务从本轮开始记录历史。确认后，原任务将停止运行。")
+                                .font(.callout).foregroundStyle(.secondary)
+                        }
                         ForEach(preview?.rows ?? []) { row in
                             VStack(alignment: .leading, spacing: 5) {
                                 let source = row.source?.path ?? row.name
@@ -104,21 +147,45 @@ struct BackupGuide: View {
             }
             .formStyle(.grouped)
             .disabled(working)
-            Divider()
-            HStack {
-                Button("取消", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction).disabled(working)
-                Spacer()
-                if working { ProgressView().controlSize(.small) }
-                if step > 0 { Button("上一步") { error = nil; step -= 1 }.disabled(working) }
-                Button(step == 3 ? "开始备份" : "继续", action: advance)
+            .id(step)
+            .clipped()
+            .transition(reduceMotion ? .opacity : .asymmetric(
+                insertion: .move(edge: forward ? .trailing : .leading).combined(with: .opacity),
+                removal: .move(edge: forward ? .leading : .trailing).combined(with: .opacity)
+            ))
+
+            VStack(spacing: 14) {
+                if working {
+                    ProgressView()
+                        .controlSize(.small)
+                        .accessibilityLabel("正在准备备份")
+                }
+                CapsuleButton(title: step == 3 ? "开始备份" : "继续",
+                              systemImage: step == 3 ? "arrow.clockwise" : "arrow.right",
+                              action: advance)
                     .keyboardShortcut(.defaultAction)
-                    .buttonStyle(.borderedProminent)
                     .disabled(working || (step == 0 && disk == nil) || (step == 2 && sources.isEmpty))
+                    .frame(maxWidth: 300)
+                HStack(spacing: 22) {
+                    if step > 0 {
+                        TextActionButton(title: "上一步", systemImage: "chevron.left") {
+                            error = nil
+                            forward = false
+                            step -= 1
+                        }
+                        .disabled(working)
+                    }
+                    TextActionButton(title: "取消", tint: .secondary) { dismiss() }
+                        .keyboardShortcut(.cancelAction)
+                        .disabled(working)
+                }
             }
-            .padding(.horizontal, 22)
-            .padding(.bottom, 17)
+            .padding(.horizontal, 26)
+            .padding(.vertical, 18)
         }
-        .frame(width: 660, height: 555)
+        .frame(width: 560, height: 620)
+        .background(CardWindowBackground())
+        .animation(reduceMotion ? .easeInOut(duration: 0.12) : .cardSpring, value: step)
         .interactiveDismissDisabled(working)
         .onAppear { login = model.loginEnabled }
         .onDisappear {
@@ -129,7 +196,7 @@ struct BackupGuide: View {
     private func pickDisk() {
         Task {
             guard let chosen = await chooseFolder(title: "选择外置硬盘根目录", prompt: "选择",
-                                                   startingAt: model.volume?.mount ?? URL(filePath: "/Volumes")) else { return }
+                                                   startingAt: restart?.mount ?? model.volume?.mount ?? URL(filePath: "/Volumes")) else { return }
             working = true
             defer { working = false }
             do {
@@ -142,6 +209,9 @@ struct BackupGuide: View {
                     }
                     return info
                 }.value
+                if let restart, info.identifier.caseInsensitiveCompare(restart.volumeID) != .orderedSame {
+                    throw BackupError.message("请选择「\(restart.mount.lastPathComponent)」对应的原硬盘。")
+                }
                 disk = chosen
                 volume = info
                 error = nil
@@ -161,6 +231,7 @@ struct BackupGuide: View {
 
     private func advance() {
         error = nil
+        forward = true
         guard step >= 2 else { step += 1; return }
         guard let disk else { return }
         working = true
@@ -168,7 +239,7 @@ struct BackupGuide: View {
             defer { working = false }
             do {
                 if step == 2 {
-                    preview = try await model.coordinator.previewSetup(volumeRoot: disk, sources: sources)
+                    preview = try await model.coordinator.previewSetup(volumeRoot: disk, sources: sources, replacing: restart?.job)
                     groups = [:]
                     step = 3
                 } else if let preview {

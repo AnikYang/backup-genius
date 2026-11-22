@@ -36,6 +36,20 @@ extension SyncState {
         }
     }
 
+    /// 产品图右下角的小徽章，像配对卡片上的连接指示。
+    var badge: String {
+        switch self {
+        case .upToDate: "checkmark"
+        case .disconnected, .unconfigured: "minus"
+        case .ready: "bolt.horizontal"
+        case .checking, .verifying: "magnifyingglass"
+        case .syncing, .recovering, .savingPoint: "arrow.triangle.2.circlepath"
+        case .paused: "pause.fill"
+        case .needsAttention, .takeoverRequired: "exclamationmark"
+        case .ejecting, .ejected: "eject.fill"
+        }
+    }
+
     var color: Color {
         switch self {
         case .upToDate, .ejected: .green
@@ -76,103 +90,85 @@ func byteCount(_ count: Int64) -> String {
     count == 0 ? "0 B" : ByteCountFormatter.string(fromByteCount: count, countStyle: .file)
 }
 
-func backupTiming(_ progress: SyncProgress) -> String {
+func backupTiming(_ progress: SyncProgress, following: Double?) -> String {
     let rate = progress.writeBytesPerSecond.map { "\(byteCount(Int64(min(max(0, $0), 1e18))))/s" } ?? "测量中"
-    if progress.processed >= progress.planned { return "写入速度 \(rate) · 正在收尾" }
-    guard let seconds = progress.estimatedSecondsRemaining, seconds.isFinite else {
-        return "写入速度 \(rate) · 剩余时间估算中"
+    let speed = progress.state == .savingPoint ? "归档写入" : "写入速度"
+    let prefix = "\(speed) \(rate) · "
+    guard let active = progress.estimatedSecondsRemaining, active.isFinite else {
+        return prefix + "剩余时间估算中"
     }
-    let formatter = DateComponentsFormatter()
-    formatter.unitsStyle = .abbreviated
-    formatter.allowedUnits = seconds >= 3600 ? [.hour, .minute] : (seconds >= 60 ? [.minute, .second] : [.second])
-    formatter.maximumUnitCount = 2
-    let duration = formatter.string(from: max(1, min(seconds.rounded(.up), 365 * 86400))) ?? "估算中"
-    return "写入速度 \(rate) · 当前同步阶段约剩 \(duration)"
+    let seconds = max(1, min(active + (following ?? 0), 365 * 86400))
+    let duration: String
+    if seconds >= 3600 {
+        let minutes = Int((seconds / 60).rounded())
+        duration = minutes % 60 == 0 ? "\(minutes / 60) 小时" : "\(minutes / 60) 小时 \(minutes % 60) 分钟"
+    } else if seconds >= 60 { duration = "\(Int((seconds / 60).rounded())) 分钟" }
+    else { duration = "\(Int(seconds.rounded(.up))) 秒" }
+    return prefix + (following == nil ? "本文件夹约剩 \(duration)，其余待估算" : "本轮备份约剩 \(duration)")
 }
 
 struct MainWindow: View {
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable var model: AppModel
+    @ViewState private var previousPage = Page.overview
+
+    private var pageForward: Bool {
+        let order = Page.allCases
+        let current = order.firstIndex(of: model.page) ?? 0
+        let previous = order.firstIndex(of: previousPage) ?? 0
+        return current >= previous
+    }
 
     var body: some View {
-        NavigationSplitView {
-            VStack(spacing: 0) {
-                List(selection: Binding<Page?>(get: { model.page }, set: { model.page = $0 ?? .overview })) {
-                    Section("备份管理") {
-                        ForEach(Page.allCases) { page in
-                            Label(page.title, systemImage: page.symbol).tag(page)
-                        }
-                    }
+        ZStack {
+            Group {
+                switch model.page {
+                case .overview: Overview(model: model)
+                case .activity: ActivityScreen(model: model)
+                case .history: HistoryScreen(model: model)
+                case .disk: DiskDiagnosticsScreen(model: model)
                 }
-                .listStyle(.sidebar)
-                Divider().padding(.horizontal, 14)
-                SidebarDisk(name: model.selectedDiskName ?? "备份硬盘", volume: model.volume,
-                            state: model.progress.state, connected: model.selectedDiskConnected, configured: model.job != nil)
             }
-            .navigationSplitViewColumnWidth(min: 180, ideal: 216, max: 260)
-        } detail: {
-            VStack(spacing: 0) {
-                if model.disks.count > 1 || showsFolderPicker {
-                    selectionBar
+            .id(model.page)
+            .transition(reduceMotion ? .opacity : .asymmetric(
+                insertion: .move(edge: pageForward ? .trailing : .leading).combined(with: .opacity),
+                removal: .move(edge: pageForward ? .leading : .trailing).combined(with: .opacity)
+            ))
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipped()
+        .background(CardWindowBackground())
+        .animation(reduceMotion ? .easeInOut(duration: 0.12) : .cardSpring, value: model.page)
+        .navigationTitle("Backup Genius")
+        .toolbar {
+            ToolbarItem(placement: .navigation) { diskPicker }
+            ToolbarItem(placement: .principal) { pagePicker }
+            ToolbarItem(placement: .primaryAction) {
+                Menu {
+                    if model.job != nil {
+                        Button("在 Finder 中打开", action: model.openFolder)
+                            .disabled(model.volume == nil || model.ejecting)
+                        Button("完整校验", action: model.verify).disabled(!model.canSync)
+                        Divider()
+                    }
+                    Button("新手引导…") { model.openBackupGuide() }.disabled(model.busy)
+                    Button("打开已有备份…") { model.setup = .existing }.disabled(model.busy)
+                    if model.job?.setID == nil, model.job != nil {
+                        Button("更改备份…") { model.setup = .configure }
+                            .disabled(model.busy || model.restoring || model.ejecting)
+                    } else if let mapping = model.selectedMapping {
+                        Button(mapping.enabled ? "停用此备份" : "启用此备份") { model.setMappingEnabled(!mapping.enabled) }
+                            .disabled(model.busy || model.volume == nil || model.job?.restoreOnly == true)
+                    }
                     Divider()
+                    SettingsLink { Text("设置…") }
+                } label: {
+                    Label("更多备份操作", systemImage: "ellipsis.circle")
                 }
-                // Native tables can propose their ideal height in a split column.
-                // Keep each page within the space left after the folder bar.
-                GeometryReader { geometry in
-                    Group {
-                        switch model.page {
-                        case .overview: Overview(model: model)
-                        case .activity: ActivityScreen(model: model)
-                        case .history: HistoryScreen(model: model)
-                        case .disk: DiskDiagnosticsScreen(model: model)
-                        }
-                    }
-                    .frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading)
-                }
-            }
-            .navigationTitle(model.page.title)
-            .navigationSubtitle(model.selectedDiskName ?? "Backup Genius")
-            .toolbar {
-                if model.job != nil {
-                    ToolbarItemGroup(placement: .primaryAction) {
-                        Button(action: model.sync) { Label("立即同步", systemImage: "arrow.clockwise") }
-                            .help("立即同步")
-                            .disabled(!model.canSync)
-                        Button(action: model.togglePause) {
-                            Label(model.progress.state == .paused ? "继续" : "暂停",
-                                  systemImage: model.progress.state == .paused ? "play" : "pause")
-                        }
-                        .help(model.progress.state == .paused ? "继续备份" : "暂停备份")
-                        .disabled(!model.canPause)
-                        Button(action: model.eject) { Label("安全推出", systemImage: "eject") }
-                            .help("安全推出")
-                            .disabled(!model.canEject)
-                        Menu {
-                            Button("在 Finder 中打开", action: model.openFolder).disabled(model.volume == nil || model.ejecting)
-                            Button("完整校验", action: model.verify).disabled(!model.canSync)
-                            if model.job?.format == .exfat {
-                                Button("接管同步…") { model.setup = .takeover }
-                                    .disabled(model.volume == nil || model.progress.state.busy || model.ejecting || model.restoring)
-                            }
-                            Divider()
-                            Button("新手引导…") { model.setup = .guide }.disabled(model.busy)
-                            Button("打开已有备份…") { model.setup = .existing }.disabled(model.busy)
-                            if model.job?.setID == nil {
-                                Button("更改备份…") { model.setup = .configure }
-                                    .disabled(model.busy || model.restoring || model.ejecting)
-                            } else if let mapping = model.selectedMapping {
-                                Button(mapping.enabled ? "停用此备份" : "启用此备份") { model.setMappingEnabled(!mapping.enabled) }
-                                    .disabled(model.busy || model.volume == nil || model.job?.restoreOnly == true)
-                            }
-                            SettingsLink { Text("设置…") }
-                        } label: {
-                            Label("更多备份操作", systemImage: "ellipsis.circle")
-                        }
-                    }
-                }
+                .help("更多备份操作")
             }
         }
-        .navigationSplitViewStyle(.balanced)
         .onAppear {
             let action = openWindow
             model.openBackupWindow = {
@@ -180,10 +176,14 @@ struct MainWindow: View {
                 NSApp.activate()
             }
         }
-        .onChange(of: model.page) { _, _ in model.loadRecords() }
+        .onChange(of: model.page) { old, _ in
+            previousPage = old
+            model.loadRecords()
+        }
         .sheet(item: $model.setup) { mode in
             switch mode {
             case .guide: BackupGuide(model: model)
+            case .restartGuide: BackupGuide(model: model, restart: model.guideRestart)
             case .takeover: TakeoverView(model: model)
             case .configure, .existing: SetupView(model: model, mode: mode)
             }
@@ -197,316 +197,213 @@ struct MainWindow: View {
         }
     }
 
-    private var showsFolderPicker: Bool { model.foldersOnSelectedDisk.count > 1 || model.job?.setID != nil }
-
-    private var selectionBar: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if model.disks.count > 1 {
-                Picker("备份硬盘", selection: Binding(
-                    get: { model.selectedDiskID }, set: { if let id = $0 { model.selectDisk(id) } }
-                )) {
-                    ForEach(model.disks) { disk in
-                        Text(model.diskLabel(disk)).tag(Optional(disk.id))
-                    }
-                }
-                .lineLimit(1)
-                .frame(maxWidth: 420, alignment: .leading)
-                .help(model.selectedDisk.map { model.diskLabel($0) } ?? "选择备份硬盘")
-            }
-            if model.page == .overview {
-                if showsFolderPicker {
-                    HStack(spacing: 12) {
-                        folderPicker
-                        Spacer(minLength: 0)
-                        addFolderButton
-                    }
-                } else {
-                    addFolderButton.frame(maxWidth: .infinity, alignment: .trailing)
-                }
-            } else if showsFolderPicker {
-                folderPicker
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 22)
-        .padding(.vertical, 8)
-    }
-
-    private var addFolderButton: some View {
-        Button("添加备份文件夹…", systemImage: "plus") { model.setup = .guide }
-            .fixedSize(horizontal: true, vertical: false)
-            .disabled(model.busy)
-    }
-
-    private var folderPicker: some View {
-        Picker("所属文件夹", selection: Binding(
-            get: { model.selectedFolder }, set: { if let id = $0 { model.selectFolder(id) } }
+    private var diskPicker: some View {
+        Picker(selection: Binding(
+            get: { model.selectedDiskID }, set: { if let id = $0 { model.selectDisk(id) } }
         )) {
-            ForEach(model.foldersOnSelectedDisk) { folder in
-                Text(folder.title).tag(Optional(folder.id))
+            ForEach(model.disks) { disk in
+                Text(model.diskLabel(disk)).tag(Optional(disk.id))
             }
+        } label: {
+            Label(model.selectedDiskName ?? "备份硬盘", systemImage: "externaldrive")
+                .lineLimit(1)
         }
-        .lineLimit(1)
-        .frame(maxWidth: 420, alignment: .leading)
-        .help(model.folders.first(where: { $0.id == model.selectedFolder })?.title ?? "所属文件夹")
-    }
-}
-
-private struct SidebarDisk: View {
-    let name: String
-    let volume: VolumeInfo?
-    let state: SyncState
-    let connected: Bool
-    let configured: Bool
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            Label {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(name)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .help(name)
-                    Text(connectionStatus)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            } icon: {
-                Image(systemName: connected ? "externaldrive.fill" : "externaldrive")
-                    .foregroundStyle(connected ? Color.accentColor : Color.secondary)
-            }
-            if let volume, volume.totalBytes > 0 {
-                ProgressView(value: min(1, max(0, 1 - Double(volume.availableBytes) / Double(volume.totalBytes))))
-                    .tint(.secondary)
-                    .accessibilityLabel("已使用空间")
-                Text("可用 \(byteCount(volume.availableBytes))")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
+        .pickerStyle(.menu)
+        .frame(maxWidth: 150)
+        .disabled(model.disks.isEmpty)
+        .help(model.selectedDisk.map { model.diskLabel($0) } ?? "选择备份硬盘")
     }
 
-    private var connectionStatus: String {
-        if let volume { return "\(volume.format.name) · 已连接" }
-        if connected { return "已连接" }
-        if state == .ejected { return "已推出" }
-        if state == .ejecting { return "正在推出" }
-        return configured ? "未连接" : "尚未选择"
+    private var pagePicker: some View {
+        Picker("页面", selection: Binding(
+            get: { model.page }, set: { model.page = $0 }
+        )) {
+            ForEach(Page.allCases) { page in
+                Image(systemName: page.symbol)
+                    .tag(page)
+                    .help(page.title)
+                    .accessibilityLabel(page.title)
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .fixedSize(horizontal: true, vertical: false)
     }
 }
 
 struct Overview: View {
     let model: AppModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         if let job = model.job {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 24) {
-                    status
-                    if let prompt = model.selectedDiskPrompt {
-                        VStack(alignment: .leading, spacing: 10) {
-                            Label {
-                                Text(prompt.volumeName).lineLimit(2).truncationMode(.middle)
-                            } icon: {
-                                Image(systemName: "externaldrive")
-                            }
-                            .font(.headline)
-                            .help(prompt.volumeName)
-                            ResponsiveActionRow {
-                                Text("已连接，可备份 \(prompt.folderCount) 个文件夹").foregroundStyle(.secondary)
-                            } actions: {
-                                HStack(spacing: 8) {
-                                    Button("稍后") { model.respondToBackupPrompt(prompt.id, backup: false) }
-                                    Button("立即备份") { model.respondToBackupPrompt(prompt.id, backup: true) }
-                                        .buttonStyle(.borderedProminent)
-                                }
-                            }
-                        }
-                        .padding(14)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(.background.secondary, in: .rect(cornerRadius: 12))
-                    }
-                    if job.setID != nil {
-                        VStack(alignment: .leading, spacing: 11) {
-                            ForEach(model.foldersOnSelectedDisk.filter { $0.job.setID == job.setID }) { folder in
-                                Button { model.selectFolder(folder.id) } label: {
-                                    HStack(spacing: 12) {
-                                        Label {
-                                            Text(folder.title).lineLimit(1).truncationMode(.middle)
-                                        } icon: {
-                                            Image(systemName: "folder")
-                                        }
-                                        Spacer(minLength: 0)
-                                        Text(folder.mapping?.enabled == false ? "已停用" : folder.snapshot.progress.state.title)
-                                            .font(.callout)
-                                            .foregroundStyle(.secondary)
-                                            .fixedSize(horizontal: true, vertical: false)
-                                    }
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .help(folder.title)
-                            }
-                        }
-                    }
-                    if model.progress.state == .takeoverRequired || (job.restoreOnly && job.format == .exfat && model.volume != nil) {
-                        Button("预览接管…") { model.setup = .takeover }.buttonStyle(.borderedProminent)
-                    }
-                    if !job.restoreOnly {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Label(model.progress.sourceObservation ?? "准备记录文件变化", systemImage: "waveform.path")
-                            Text(model.displayedProgress.state.busy ? "同步期间的新变化会继续记录，留待下一轮处理。" :
-                                 (model.progress.sourceNeedsScan ? "事件记录需要补充核对；连接后自动处理。" :
-                                  "已记录 \(model.progress.pendingSourcePaths.formatted()) 个待核对路径，硬盘断开时继续记录。"))
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                    }
-                    route(job)
-                    if model.displayedProgress.elapsedSeconds > 0 || model.displayedProgress.state.busy {
-                        metrics
-                    } else {
-                        Text("开始备份后显示本次进度与写入量。")
-                            .font(.callout).foregroundStyle(.secondary)
-                    }
-                    if model.progress.unmanaged > 0 || model.progress.issueCount > 0 {
-                        notices
-                    }
-                    Divider()
-                    ResponsiveActionRow {
-                        Label("保留旧版 \(BackupJob.retentionDays) 天", systemImage: "clock.arrow.circlepath")
-                    } actions: {
-                        Button("打开备份", systemImage: "folder", action: model.openFolder)
-                            .disabled(model.volume == nil || model.progress.state.busy)
-                    }
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+            CardPage(width: 560) {
+                hero(job).staggered(0)
+                if model.foldersOnSelectedDisk.count > 1 || job.setID != nil {
+                    foldersCard(job).cardTransition().staggered(1)
                 }
-                .frame(maxWidth: 850)
-                .padding(22)
-                .frame(maxWidth: .infinity, alignment: .top)
+                if !job.restoreOnly { observationCard.cardTransition().staggered(2) }
+                routeCard(job).staggered(3)
+                if model.displayedProgress.elapsedSeconds > 0 || model.displayedProgress.state.busy {
+                    metricsCard.cardTransition().staggered(4)
+                }
+                if model.progress.unmanaged > 0 || model.progress.issueCount > 0 {
+                    noticesCard.cardTransition().staggered(5)
+                }
+                Text("保留旧版 \(BackupJob.retentionDays) 天 · 支持 \(job.format.name) 备份")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 2)
             }
+            .spring(state)
+            .spring(model.selectedFolder)
         } else {
-            ViewThatFits(in: .vertical) {
+            VStack {
+                Spacer(minLength: 0)
                 empty
-                ScrollView { empty }
+                Spacer(minLength: 0)
             }
+            .padding(24)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
-    private var empty: some View {
-        VStack(spacing: 18) {
-            ZStack(alignment: .bottomTrailing) {
-                RoundedRectangle(cornerRadius: 24)
-                    .fill(.tint.opacity(0.10))
-                    .frame(width: 94, height: 94)
-                    .overlay {
-                        Image(systemName: "externaldrive.fill")
-                            .font(.system(size: 42, weight: .medium))
-                            .foregroundStyle(.tint)
-                    }
-                Image(systemName: "arrow.triangle.2.circlepath")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .padding(9)
-                    .background(.tint, in: .circle)
-                    .padding(-3)
-            }
-            .accessibilityHidden(true)
-            VStack(spacing: 8) {
-                Text("连接硬盘，即可备份")
-                    .font(.largeTitle.weight(.semibold))
-                Text("选好外置硬盘和要备份的文件夹。再次连接已登记的硬盘时，Backup Genius 会提示你开始备份。")
-                    .font(.body)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .lineSpacing(3)
-            }
-            HStack(spacing: 10) {
-                Button("新手引导…") { model.setup = .guide }
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut(.defaultAction)
-                Button("打开已有备份…") { model.setup = .existing }
-                    .buttonStyle(.bordered)
-            }
-            .controlSize(.large)
-            Label("支持 APFS 与 exFAT", systemImage: "externaldrive")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .padding(.top, 5)
-        }
-        .padding(28)
-        .frame(maxWidth: .infinity)
+    // MARK: 配对卡片
+
+    private var state: SyncState { model.displayedProgress.state }
+
+    private var heroTitle: String {
+        model.selectedDiskName ?? model.job?.volumeName ?? "Backup Genius"
     }
 
-    private var status: some View {
-        let progress = model.displayedProgress
-        let state = progress.state
-        return VStack(alignment: .leading, spacing: 16) {
-            HStack(alignment: .top, spacing: 14) {
-                Image(systemName: state.symbol)
-                    .font(.system(size: 24, weight: .medium))
-                    .foregroundStyle(state.color)
-                    .frame(width: 54, height: 54)
-                    .background(state.color.opacity(0.12), in: .rect(cornerRadius: 15))
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(model.ejecting ? "正在安全推出" : overviewTitle(state))
-                        .font(.title2.weight(.semibold))
-                    Text(statusDetail)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                        .lineLimit(4)
-                        .help(statusDetail)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 0)
-            }
-            if let running = model.folders.first(where: { $0.id == model.runningFolder }), running.id != model.selectedFolder,
-               running.job.volumeID == model.job?.volumeID {
-                Text("当前正在处理：\(running.title)")
-                    .font(.callout).foregroundStyle(.secondary)
-                    .lineLimit(1).truncationMode(.middle).help(running.title)
-            }
-            if state.busy || model.ejecting {
-                if let fraction = progress.fraction, !model.ejecting {
-                    ProgressView(value: fraction) {
-                        Text("\(progress.processed.formatted()) / \(progress.planned.formatted()) 项")
-                            .font(.caption.monospacedDigit())
-                    }
-                } else {
-                    ProgressView()
-                        .progressViewStyle(.linear)
-                        .accessibilityLabel(state.title)
-                }
-                if state == .savingPoint && model.job?.format == .apfs {
-                    Text("正在保存文件版本与目录信息").font(.callout).foregroundStyle(.secondary)
-                } else if state == .savingPoint {
-                    Text("归档写入 \(progress.writeBytesPerSecond.map { byteCount(Int64($0)) + "/s" } ?? "测量中") · 剩余时间估算中")
-                        .font(.callout.monospacedDigit()).foregroundStyle(.secondary)
-                }
-                if !model.ejecting && (state == .checking || state == .verifying || (state == .syncing && progress.planned > 0)) {
-                    Text(state == .syncing ? backupTiming(progress) : "剩余时间估算中")
-                        .font(.callout.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-                if let path = progress.currentPath {
-                    Text(path)
+    private var headline: String {
+        if model.ejecting { return "正在安全推出" }
+        if model.selectedDiskPrompt != nil { return "等待确认备份" }
+        return state == .disconnected && model.selectedDiskConnected ? "硬盘已连接" : state.title
+    }
+
+    private func hero(_ job: BackupJob) -> some View {
+        PairingCard(artwork: {
+            InteractiveDrive()
+        }, title: heroTitle, subtitle: statusDetail) {
+            VStack(spacing: 16) {
+                StatusPill(title: headline, symbol: state.symbol, tint: state.color)
+                    .spring(headline)
+                if let running = model.folders.first(where: { $0.id == model.runningFolder }),
+                   running.id != model.selectedFolder, running.job.volumeID == job.volumeID {
+                    Text("当前正在处理：\(running.title)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                        .help(path)
+                        .help(running.title)
+                }
+                if state.busy || model.ejecting { progressDetail.cardTransition() }
+                if let volume = model.volume, volume.totalBytes > 0 {
+                    VStack(spacing: 6) {
+                        ProgressView(value: min(1, max(0, 1 - Double(volume.availableBytes) / Double(volume.totalBytes))))
+                            .tint(.secondary)
+                            .accessibilityLabel("已使用空间")
+                        Text("\(volume.format.name) · 可用 \(byteCount(volume.availableBytes))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: 320)
+                    .cardTransition()
+                }
+            }
+            .padding(.top, 14)
+        } actions: {
+            VStack(spacing: 16) {
+                primaryButton(job)
+                    .frame(maxWidth: 300)
+                    .frame(maxWidth: .infinity)
+                HStack(spacing: 20) {
+                    if let prompt = model.selectedDiskPrompt {
+                        TextActionButton(title: "稍后", tint: .secondary) {
+                            model.respondToBackupPrompt(prompt.id, backup: false)
+                        }
+                    }
+                    if model.progress.needsTargetSelection == true && model.selectedDiskConnected && !job.restoreOnly && job.setID == nil {
+                        TextActionButton(title: "找回原备份…", action: model.chooseBackupLocation)
+                            .disabled(model.busy)
+                    }
+                    if model.canPause && (state.busy || state == .paused) && model.selectedDiskPrompt == nil {
+                        TextActionButton(title: state == .paused ? "继续备份" : "暂停备份",
+                                         systemImage: state == .paused ? "play" : "pause",
+                                         action: model.togglePause)
+                    }
+                    TextActionButton(title: "安全推出", systemImage: "eject", tint: .secondary, action: model.eject)
+                        .disabled(!model.canEject)
                 }
             }
         }
-        .padding(.top, 4)
+        .animation(.cardSpring, value: state)
+    }
+
+    @ViewBuilder
+    private func primaryButton(_ job: BackupJob) -> some View {
+        if model.progress.needsTargetSelection == true && model.selectedDiskConnected && !job.restoreOnly {
+            CapsuleButton(title: "将此硬盘重新设为备份盘…", systemImage: "externaldrive.badge.plus",
+                          action: model.offerRestartGuide).disabled(model.busy)
+        } else if let prompt = model.selectedDiskPrompt {
+            CapsuleButton(title: "立即备份", systemImage: "arrow.clockwise") {
+                model.respondToBackupPrompt(prompt.id, backup: true)
+            }
+        } else if model.progress.needsTargetSelection == true && model.selectedDiskConnected && job.setID == nil {
+            CapsuleButton(title: "选择原备份位置…", systemImage: "folder.badge.questionmark") {
+                model.chooseBackupLocation()
+            }.disabled(model.busy)
+        } else if state == .takeoverRequired || (job.restoreOnly && job.format == .exfat && model.volume != nil) {
+            CapsuleButton(title: "预览接管…", systemImage: "arrow.left.arrow.right") { model.setup = .takeover }
+        } else if job.restoreOnly {
+            CapsuleButton(title: "恢复当前备份…", systemImage: "arrow.uturn.backward") { model.restore(nil) }
+                .disabled(!model.canRestore)
+        } else if state == .paused {
+            CapsuleButton(title: "继续备份", systemImage: "play.fill", action: model.togglePause)
+                .disabled(!model.canPause)
+        } else {
+            CapsuleButton(title: state.busy ? "正在备份" : "立即同步",
+                          systemImage: state.busy ? "arrow.triangle.2.circlepath" : "arrow.clockwise",
+                          action: model.sync)
+                .disabled(!model.canSync)
+        }
+    }
+
+    private var progressDetail: some View {
+        let progress = model.displayedProgress
+        return VStack(spacing: 10) {
+            if let fraction = progress.fraction, !model.ejecting {
+                ProgressView(value: fraction)
+                    .tint(.accentColor)
+                    .frame(maxWidth: 320)
+                    .animation(.easeInOut(duration: 0.25), value: fraction)
+                Text("\(progress.processed.formatted()) / \(progress.planned.formatted()) 项")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .contentTransition(.numericText())
+            } else {
+                ProgressView()
+                    .controlSize(.small)
+                    .accessibilityLabel(headline)
+            }
+            if !model.ejecting && [.checking, .verifying, .syncing, .savingPoint].contains(state) {
+                Text(state == .checking || state == .verifying ? "剩余时间估算中" : backupTiming(progress, following: model.followingSeconds))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            if let path = progress.currentPath {
+                Text(path)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: 360)
+                    .help(path)
+            }
+        }
+        .frame(maxWidth: .infinity)
     }
 
     private var statusDetail: String {
@@ -517,7 +414,7 @@ struct Overview: View {
         case .disconnected:
             if model.selectedDiskConnected {
                 return model.selectedDiskPrompt != nil
-                    ? "确认后将处理已记录的文件变化。" : "可立即备份或校验。"
+                    ? "已连接，可备份 \(model.selectedDiskPrompt?.folderCount ?? 0) 个文件夹。确认后处理已记录的变化。" : "可立即备份或校验。"
             }
             return "连接 \(model.selectedDiskName ?? "备份硬盘") 以继续。"
         case .ready:
@@ -546,16 +443,68 @@ struct Overview: View {
         }
     }
 
-    private func overviewTitle(_ state: SyncState) -> String {
-        if model.selectedDiskPrompt != nil {
-            return "等待确认备份"
+    // MARK: 分组卡片
+
+    private func foldersCard(_ job: BackupJob) -> some View {
+        InfoCard(title: "所属文件夹", systemImage: "folder") {
+            if model.foldersOnSelectedDisk.count > 1 {
+                Picker("所属文件夹", selection: Binding(
+                    get: { model.selectedFolder }, set: { if let id = $0 { model.selectFolder(id) } }
+                )) {
+                    ForEach(model.foldersOnSelectedDisk) { folder in
+                        Text(folder.title).tag(Optional(folder.id))
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .help(model.folders.first(where: { $0.id == model.selectedFolder })?.title ?? "所属文件夹")
+            }
+            if job.setID != nil {
+                ForEach(model.foldersOnSelectedDisk.filter { $0.job.setID == job.setID }) { folder in
+                    Button { model.selectFolder(folder.id) } label: {
+                        HStack(spacing: 12) {
+                            Label {
+                                Text(folder.title).lineLimit(1).truncationMode(.middle)
+                            } icon: {
+                                Image(systemName: "folder")
+                            }
+                            Spacer(minLength: 0)
+                            if folder.id == model.selectedFolder {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(.tint)
+                                    .transition(.scale.combined(with: .opacity))
+                            }
+                            Text(folder.mapping?.enabled == false ? "已停用" : folder.snapshot.progress.state.title)
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(folder.title)
+                    .spring(model.selectedFolder)
+                }
+            }
+            TextActionButton(title: "添加备份文件夹…", systemImage: "plus") { model.openBackupGuide() }
+                .disabled(model.busy)
         }
-        return state == .disconnected && model.selectedDiskConnected ? "硬盘已连接" : state.title
     }
 
-    private func route(_ job: BackupJob) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("所选文件夹的备份路径").font(.headline)
+    private var observationCard: some View {
+        InfoCard(title: model.progress.sourceObservation ?? "准备记录文件变化", systemImage: "waveform.path") {
+            Text(model.displayedProgress.state.busy ? "同步期间的新变化会继续记录，留待下一轮处理。" :
+                 (model.progress.sourceNeedsScan ? "事件记录需要补充核对；连接后自动处理。" :
+                  "已记录 \(model.progress.pendingSourcePaths.formatted()) 个待核对路径，硬盘断开时继续记录。"))
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func routeCard(_ job: BackupJob) -> some View {
+        InfoCard(title: "备份路径", systemImage: "arrow.triangle.2.circlepath") {
             let target = FolderTile(role: "目标文件夹", title: job.target.lastPathComponent,
                                     path: job.target.path, icon: "externaldrive.fill")
             if job.restoreOnly {
@@ -564,65 +513,55 @@ struct Overview: View {
                 let source = FolderTile(role: "源文件夹", title: job.source.lastPathComponent,
                                         path: job.source.path, icon: "folder.fill")
                 ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 14) {
-                        source.frame(minWidth: 205, idealWidth: 205, maxWidth: .infinity)
-                        routeArrow("arrow.right")
-                        target.frame(minWidth: 205, idealWidth: 205, maxWidth: .infinity)
-                    }
-                    VStack(spacing: 8) {
+                    HStack(spacing: 12) {
                         source
-                        routeArrow("arrow.down")
+                        Image(systemName: "arrow.right")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .accessibilityLabel("同步到")
+                        target
+                    }
+                    VStack(spacing: 10) {
+                        source
+                        Image(systemName: "arrow.down")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .accessibilityLabel("同步到")
                         target
                     }
                 }
             }
+            HStack {
+                Label("保留旧版 \(BackupJob.retentionDays) 天", systemImage: "clock.arrow.circlepath")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                TextActionButton(title: "打开备份", systemImage: "folder", action: model.openFolder)
+                    .disabled(model.volume == nil || model.progress.state.busy)
+            }
         }
     }
 
-    private func routeArrow(_ symbol: String) -> some View {
-        Image(systemName: symbol)
-            .font(.subheadline.weight(.medium))
-            .foregroundStyle(.secondary)
-            .accessibilityLabel("同步到")
-    }
-
-    private var metrics: some View {
+    private var metricsCard: some View {
         let progress = model.displayedProgress
-        return VStack(alignment: .leading, spacing: 12) {
-            Text("本次同步").font(.headline)
-            let skipped = Metric(name: "已跳过", value: progress.skipped.formatted(), unit: "个未变化文件")
-            let written = Metric(name: "最新副本写入", value: byteCount(progress.latestWrittenBytes), unit: "文件数据")
-            let history = Metric(name: "历史数据写入", value: byteCount(progress.historyWrittenBytes), unit: "已归档的数据")
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 0) {
-                    skipped.fixedSize(horizontal: true, vertical: false).frame(maxWidth: .infinity, alignment: .leading)
-                    Divider().frame(height: 43)
-                    written.fixedSize(horizontal: true, vertical: false).frame(maxWidth: .infinity, alignment: .leading)
-                    Divider().frame(height: 43)
-                    history.fixedSize(horizontal: true, vertical: false).frame(maxWidth: .infinity, alignment: .leading)
-                }
-                VStack(alignment: .leading, spacing: 12) {
-                    skipped
-                    Divider().padding(.horizontal, 16)
-                    written
-                    Divider().padding(.horizontal, 16)
-                    history
-                }
+        return InfoCard(title: "本次同步", systemImage: "chart.bar") {
+            HStack(spacing: 0) {
+                Metric(name: "已跳过", value: progress.skipped.formatted(), unit: "个未变化文件")
+                Divider().frame(height: 46)
+                Metric(name: "最新副本写入", value: byteCount(progress.latestWrittenBytes), unit: "文件数据")
+                Divider().frame(height: 46)
+                Metric(name: "历史数据写入", value: byteCount(progress.historyWrittenBytes), unit: "已归档的数据")
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.vertical, 14)
-            .background(.background.secondary, in: .rect(cornerRadius: 12))
-            .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(.separator) }
             if let reused = progress.reusedFiles, reused > 0 {
                 Label("已沿用 \(reused.formatted()) 个一致的文件或链接", systemImage: "checkmark.circle")
-                    .font(.subheadline)
+                    .font(.caption)
                     .foregroundStyle(.secondary)
             }
         }
     }
 
-    private var notices: some View {
-        VStack(alignment: .leading, spacing: 8) {
+    private var noticesCard: some View {
+        InfoCard {
             if model.progress.issueCount > 0 {
                 Label("\(model.progress.issueCount) 个项目需要处理", systemImage: "exclamationmark.circle")
                     .foregroundStyle(.orange)
@@ -634,6 +573,28 @@ struct Overview: View {
         }
         .font(.subheadline)
     }
+
+    private var empty: some View {
+        PairingCard(artwork: {
+            InteractiveDrive()
+        }, title: "连接硬盘，即可备份",
+           subtitle: "选好外置硬盘和要备份的文件夹。再次连接已登记的硬盘时，Backup Genius 会提示你开始备份。") {
+            EmptyView()
+        } actions: {
+            VStack(spacing: 16) {
+                CapsuleButton(title: "新手引导…", systemImage: "sparkles") { model.openBackupGuide() }
+                    .keyboardShortcut(.defaultAction)
+                    .frame(maxWidth: 280)
+                TextActionButton(title: "打开已有备份…") { model.setup = .existing }
+                Label("支持 APFS 与 exFAT", systemImage: "externaldrive")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.top, 6)
+            }
+            .frame(maxWidth: .infinity)
+        }
+        .frame(maxWidth: CardMetrics.heroWidth)
+    }
 }
 
 private struct FolderTile: View {
@@ -643,22 +604,21 @@ private struct FolderTile: View {
     let icon: String
 
     var body: some View {
-        HStack(alignment: .top, spacing: 11) {
+        HStack(alignment: .top, spacing: 10) {
             Image(systemName: icon)
                 .font(.title3)
                 .foregroundStyle(.tint)
-                .frame(width: 26)
+                .frame(width: 24)
                 .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(role).font(.caption).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(role).font(.caption2).foregroundStyle(.secondary)
                 Text(title).font(.subheadline.weight(.semibold)).lineLimit(1).truncationMode(.middle)
-                Text(path).font(.caption).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
+                Text(path).font(.caption2).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
             }
         }
-        .padding(13)
+        .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.background.secondary, in: .rect(cornerRadius: 12))
-        .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(.separator) }
+        .background(Color(nsColor: .windowBackgroundColor), in: .rect(cornerRadius: CardMetrics.innerRadius))
         .help(path)
         .accessibilityElement(children: .combine)
     }
@@ -670,13 +630,16 @@ private struct Metric: View {
     let unit: String
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .center, spacing: 4) {
             Text(name).font(.caption).foregroundStyle(.secondary)
             Text(value).font(.title2.monospacedDigit().weight(.semibold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
+                .contentTransition(.numericText())
             Text(unit).font(.caption2).foregroundStyle(.secondary)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 16)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 8)
         .accessibilityElement(children: .combine)
     }
 }

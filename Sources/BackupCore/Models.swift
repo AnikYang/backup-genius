@@ -88,6 +88,7 @@ public struct SyncProgress: Codable, Sendable {
     public var lastSuccess: Date?
     public var currentPath: String?
     public var message: String?
+    public var needsTargetSelection: Bool?
     public var issueCount = 0
     public var reusedFiles: Int? = nil
     public var lastRunID: UUID? = nil
@@ -148,6 +149,7 @@ public struct HistoryItem: Codable, Identifiable, Sendable {
 
 public enum BackupError: LocalizedError, Sendable {
     case message(String)
+    case targetUnavailable(String)
     case io(String, String, Int32)
     case unstable(String)
     case disconnected
@@ -156,7 +158,7 @@ public enum BackupError: LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case let .message(value): value
+        case let .message(value), let .targetUnavailable(value): value
         case let .io(action, path, code): "\(action) \(path)：\(String(cString: strerror(code)))"
         case let .unstable(path): "等待文件稳定：\(path)"
         case .disconnected: "等待指定硬盘连接"

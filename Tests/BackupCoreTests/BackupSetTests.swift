@@ -57,27 +57,267 @@ private final class SetFault: @unchecked Sendable {
 }
 
 extension BackupCoreTests {
-    @Test("Transfer timing uses actual writes and waits for a useful work sample")
-    func transferTiming() {
-        let meter = TransferProgress(total: 1000, at: 0)
-        var progress = SyncProgress(state: .syncing)
-        meter.beginBatch(500)
-        meter.record(read: 100, written: 100)
-        #expect(!meter.sample(at: 0.1, progress: &progress))
-        #expect(meter.sample(at: 0.5, progress: &progress))
-        #expect(progress.writeBytesPerSecond == 200)
-        #expect(progress.estimatedSecondsRemaining == nil)
-        meter.record(read: 100)
-        #expect(meter.sample(at: 1.1, progress: &progress))
-        #expect(progress.writeBytesPerSecond == 0)
-        #expect(progress.estimatedSecondsRemaining != nil)
-        #expect(meter.sample(at: 3.2, progress: &progress))
-        #expect(progress.estimatedSecondsRemaining == nil)
+    @Test("Manual sync during mount refresh reports a missing destination and relinks the original task", .enabled(if: ProcessInfo.processInfo.environment["BACKUP_GENIUS_TEST_EXFAT"] != nil), arguments: [false, true])
+    func manualRelink(organized: Bool) async throws {
+        let fixture = try SetFixture(.exfat)
+        let source = try fixture.source("Source")
+        let target = fixture.mount.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        let moved = fixture.mount.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: moved); try? FileManager.default.removeItem(at: target) }
+        let original = fixture.coordinator()
+        try await original.start()
+        let job = try await original.legacy.configure(source: source, target: target, automatic: false, existingFiles: .preserve,
+                                                      volumeRoot: organized ? fixture.mount : nil)
+        fixture.jobs.insert(job.id)
+        await original.sync(job.id)
+        await original.finishAndClose()
+        try FileManager.default.moveItem(at: target, to: moved)
+        let changed = Data("other".utf8)
+        let payload = source.appending(path: "payload.bin")
+        let mtime = try FileManager.default.attributesOfItem(atPath: payload.path)[.modificationDate] as! Date
+        try changed.write(to: payload)
+        try FileManager.default.setAttributes([.modificationDate: mtime], ofItemAtPath: payload.path)
+        let current = fixture.coordinator()
+        try await current.start()
+        await current.volumesDidChange(mounted: fixture.mount)
+        await current.sync(job.id)
+        for _ in 0..<100 {
+            if current.legacy.presentation.progress.needsTargetSelection == true { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(current.legacy.presentation.progress.state == .needsAttention)
+        #expect(current.legacy.presentation.progress.needsTargetSelection == true)
+        #expect(!FileManager.default.fileExists(atPath: target.path))
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+        await #expect(throws: (any Error).self) { try await current.repairTarget(job.id, folder: target, volumeRoot: fixture.mount, startFresh: false) }
+        if organized {
+            await #expect(throws: (any Error).self) { try await current.repairTarget(job.id, folder: moved, volumeRoot: fixture.mount, startFresh: false) }
+            try FileManager.default.removeItem(at: target)
+        }
+        let repaired = try await current.repairTarget(job.id, folder: moved, volumeRoot: fixture.mount, startFresh: false)
+        #expect(repaired.id == job.id && repaired.targetRelativePath == moved.lastPathComponent)
+        await current.sync(job.id)
+        // A mount refresh can queue the click. Observe the completed run before inspecting bytes.
+        for _ in 0..<100 {
+            if current.legacy.presentation.progress.state == .upToDate { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(current.legacy.presentation.progress.state == .upToDate)
+        #expect(try Data(contentsOf: moved.appending(path: "payload.bin")) == changed)
+        await current.finishAndClose()
+        let restart = fixture.coordinator()
+        try await restart.start()
+        await restart.sync(job.id)
+        #expect(restart.legacy.presentation.progress.state == .upToDate)
+        #expect(restart.legacy.presentation.job?.target.path == moved.path)
+        await restart.finishAndClose()
+    }
+
+    @Test("Rebuild after destination loss only accepts an empty folder on the bound disk", .enabled(if: ProcessInfo.processInfo.environment["BACKUP_GENIUS_TEST_APFS"] != nil && ProcessInfo.processInfo.environment["BACKUP_GENIUS_TEST_EXFAT"] != nil))
+    func manualFreshTarget() async throws {
+        let fixture = try SetFixture(.exfat), other = try SetFixture(.apfs)
+        let source = try fixture.source("Source"), target = fixture.mount.appending(path: UUID().uuidString)
+        let next = fixture.mount.appending(path: UUID().uuidString), wrong = other.mount.appending(path: UUID().uuidString)
+        for url in [target, next, wrong] { try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false) }
+        defer { for url in [target, next, wrong] { try? FileManager.default.removeItem(at: url) } }
+        let original = fixture.coordinator()
+        try await original.start()
+        let job = try await original.legacy.configure(source: source, target: target, automatic: false)
+        await original.sync(job.id)
+        await original.finishAndClose()
+        try FileManager.default.removeItem(at: target)
+        let current = fixture.coordinator()
+        try await current.start()
+        await current.sync(job.id)
+        #expect(current.legacy.presentation.progress.needsTargetSelection == true)
+        await #expect(throws: (any Error).self) { try await current.repairTarget(job.id, folder: wrong, volumeRoot: other.mount, startFresh: true) }
+        let unrelated = next.appending(path: "keep.txt")
+        try Data([42]).write(to: unrelated)
+        await #expect(throws: (any Error).self) { try await current.repairTarget(job.id, folder: next, volumeRoot: fixture.mount, startFresh: true) }
+        #expect(try Data(contentsOf: unrelated) == Data([42]))
+        #expect(current.legacy.presentation.job?.id == job.id)
+        try FileManager.default.removeItem(at: unrelated)
+        let fresh = try await current.repairTarget(job.id, folder: next, volumeRoot: fixture.mount, startFresh: true)
+        fixture.jobs.insert(fresh.id)
+        #expect(fresh.id != job.id)
+        await current.sync(fresh.id)
+        #expect(try Data(contentsOf: next.appending(path: "payload.bin")) == Data(contentsOf: source.appending(path: "payload.bin")))
+        #expect(current.legacy.presentation.progress.state == .upToDate)
+        await current.finishAndClose()
+    }
+
+    @Test("Missing registration re-runs onboarding on the same disk and survives cancellation and restart",
+          .enabled(if: ProcessInfo.processInfo.environment["BACKUP_GENIUS_TEST_EXFAT"] != nil &&
+                       ProcessInfo.processInfo.environment["BACKUP_GENIUS_TEST_APFS"] != nil), arguments: [false, true])
+    func restartOnboarding(collection: Bool) async throws {
+        let f = try SetFixture(.exfat), other = try SetFixture(.apfs)
+        let source = try f.source("Photos")
+        let original = f.coordinator()
+        try await original.start()
+        let old: UUID
+        let target = f.mount.appending(path: collection ? BackupSet.folderName : UUID().uuidString)
+        if collection {
+            let draft = try await original.previewSetup(volumeRoot: f.mount, sources: [source])
+            let set = try await original.confirmSetup(draft.id, automatic: false, ejectAfterBackup: false)
+            f.track(set); old = set.mappings[0].job
+        } else {
+            try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+            old = try await original.legacy.configure(source: source, target: target, automatic: false).id
+        }
+        await original.sync(old)
+        await original.finishAndClose()
+        let marker = target.appending(path: collection ? identityName : "\(controlName)/job.json")
+        let savedMarker = try Data(contentsOf: marker)
+        try FileManager.default.removeItem(at: marker)
+        defer { if !collection { try? FileManager.default.removeItem(at: target) } }
+        let occupied = f.mount.appending(path: "BackupGenius/Photos")
+        try FileManager.default.createDirectory(at: occupied, withIntermediateDirectories: true)
+        let personal = occupied.appending(path: "payload.bin")
+        try Data("old, unrelated bytes".utf8).write(to: personal)
+        let current = f.coordinator()
+        try await current.start()
+        #expect(await current.presentation.folders.first { $0.id == old }?.snapshot.progress.needsTargetSelection == true)
+        #expect(await current.presentation.backupPrompts.isEmpty)
+        await #expect(throws: (any Error).self) {
+            try await current.previewSetup(volumeRoot: other.mount, sources: [source], replacing: old)
+        }
+        let canceled = try await current.previewSetup(volumeRoot: f.mount, sources: [source], replacing: old)
+        await current.discardSetup(canceled.id)
+        #expect(await current.presentation.folders.contains { $0.id == old })
+        #expect(!FileManager.default.fileExists(atPath: marker.path))
+        let stale = try await current.previewSetup(volumeRoot: f.mount, sources: [source], replacing: old)
+        try savedMarker.write(to: marker)
+        await #expect(throws: (any Error).self) { try await current.confirmSetup(stale.id) }
+        try FileManager.default.removeItem(at: marker)
+        let preview = try await current.previewSetup(volumeRoot: f.mount, sources: [source], replacing: old)
+        let folder = try #require(preview.rows.first?.folder)
+        #expect(folder != "Photos")
+        let fresh = try await current.confirmSetup(preview.id, automatic: false, ejectAfterBackup: false)
+        f.track(fresh)
+        let id = fresh.mappings[0].job
+        #expect(id != old)
+        #expect(await current.presentation.folders.map(\.id) == [id])
+        await current.sync(id)
+        #expect(try Data(contentsOf: f.mount.appending(path: "BackupGenius/\(folder)/payload.bin")) == Data("first".utf8))
+        #expect(try Data(contentsOf: personal) == Data("old, unrelated bytes".utf8))
+        await current.finishAndClose()
+        let reopened = f.coordinator()
+        try await reopened.start()
+        #expect(await reopened.presentation.folders.map(\.id) == [id])
+        await reopened.finishAndClose()
+    }
+
+    @Test("Interrupted replacement publishes the new binding exactly once",
+          .enabled(if: ProcessInfo.processInfo.environment["BACKUP_GENIUS_TEST_EXFAT"] != nil),
+          arguments: [SetInterruption.prepared, .published])
+    func recoverOnboarding(point: SetInterruption) async throws {
+        let f = try SetFixture(.exfat), source = try f.source("Pictures")
+        let original = f.coordinator()
+        try await original.start()
+        let first = try await original.previewSetup(volumeRoot: f.mount, sources: [source])
+        let set = try await original.confirmSetup(first.id, automatic: false, ejectAfterBackup: false)
+        f.track(set)
+        await original.finishAndClose()
+        try FileManager.default.removeItem(at: f.mount.appending(path: BackupSet.folderName))
+        let fault = SetFault()
+        let failed = BackupCoordinator(storage: f.state, interruption: { try fault.trigger($0) })
+        try await failed.start()
+        let draft = try await failed.previewSetup(volumeRoot: f.mount, sources: [source], replacing: set.mappings[0].job)
+        fault.point = point
+        await #expect(throws: (any Error).self) { try await failed.confirmSetup(draft.id, automatic: false, ejectAfterBackup: false) }
+        await failed.finishAndClose()
+        let next = f.coordinator()
+        try await next.start()
+        let folder = try #require(await next.presentation.folders.first)
+        #expect(await next.presentation.folders.count == 1)
+        #expect(folder.job.setID != set.id && folder.id != set.mappings[0].job)
+        f.jobs.insert(folder.id)
+        await next.sync(folder.id)
+        #expect(try Data(contentsOf: f.mount.appending(path: "BackupGenius/Pictures/payload.bin")) == Data("first".utf8))
+        await next.finishAndClose()
+    }
+
+    @Test("ETA survives short commit stalls and does not jump when file sizes change")
+    func transferTiming() throws {
+        let meter = TransferProgress(total: 20_000, at: 0)
+        var p = SyncProgress(state: .syncing)
+        meter.beginBatch(12_000)
+        meter.record(written: 100)
+        #expect(!meter.sample(at: 0.1, progress: &p))
+        #expect(meter.sample(at: 0.5, progress: &p))
+        #expect(p.writeBytesPerSecond == 200 && p.estimatedSecondsRemaining == nil)
+        for t in 1...15 {
+            meter.record(read: 100)
+            meter.sample(at: Double(t), progress: &p)
+        }
+        let before = try #require(p.estimatedSecondsRemaining)
+        meter.sample(at: 18, progress: &p)
+        #expect(p.writeBytesPerSecond == 0 && p.estimatedSecondsRemaining == before)
+        meter.record(written: 7_000)
+        meter.sample(at: 19, progress: &p)
+        let after = try #require(p.estimatedSecondsRemaining)
+        #expect(after < before && after > before * 0.9)
         meter.finishBatch()
-        meter.beginBatch(500)
+        p.state = .savingPoint
+        meter.beginBatch(8_000)
+        meter.sample(at: 20, progress: &p)
+        #expect(p.estimatedSecondsRemaining != nil)
+        meter.sample(at: 66, progress: &p)
+        #expect(p.estimatedSecondsRemaining == nil)
+        meter.record(written: 100)
+        meter.sample(at: 67, progress: &p)
+        #expect(p.estimatedSecondsRemaining != nil)
         meter.finishBatch()
-        #expect(meter.sample(at: 3.5, progress: &progress))
-        #expect(progress.estimatedSecondsRemaining == nil)
+        meter.sample(at: 68, progress: &p)
+        #expect(p.estimatedSecondsRemaining == nil)
+    }
+
+    @Test("Real disk activity keeps timing during a long batch awaiting commit")
+    func transferBatchAtCap() {
+        let meter = TransferProgress(total: 2_000, at: 0)
+        var p = SyncProgress(state: .syncing)
+        meter.beginBatch(1_000)
+        meter.record(read: 900)
+        meter.sample(at: 6, progress: &p)
+        let estimate = p.estimatedSecondsRemaining
+        #expect(estimate != nil)
+        meter.record(written: 100)
+        meter.sample(at: 53, progress: &p)
+        #expect(p.estimatedSecondsRemaining == estimate)
+        meter.finishPlan()
+        meter.sample(at: 54, progress: &p)
+        #expect(p.estimatedSecondsRemaining == nil)
+    }
+
+    @Test("Restore point reuse is removed from the remaining budget")
+    func restorePointReuseTiming() {
+        let transfer = TransferProgress(total: 2_000, at: 0)
+        var p = SyncProgress(state: .syncing)
+        transfer.beginBatch(1_000)
+        transfer.finishBatch()
+        transfer.sample(at: 6, progress: &p)
+        #expect(p.estimatedSecondsRemaining != nil)
+        transfer.omit(1_000)
+        transfer.sample(at: 7, progress: &p)
+        #expect(p.estimatedSecondsRemaining == nil)
+    }
+
+    @Test("Pending folders estimate from completed runs and resist an outlier")
+    func durationHistory() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let db = try Catalog(dir.appending(path: "eta.sqlite"))
+        #expect(try db.typicalRunDuration() == nil)
+        let start = Date()
+        for (i, seconds) in [120, 10, 11, 12, 13, 3600, 5000].enumerated() {
+            let tag = BackupRunTag(id: UUID(), started: start.addingTimeInterval(Double(i)))
+            try db.beginRun(tag)
+            try db.finishRun(tag.id, outcome: i == 6 ? .interrupted : .completed,
+                             at: tag.started.addingTimeInterval(Double(seconds)), issues: 0)
+        }
+        #expect(try db.typicalRunDuration() == 12)
     }
 
     @Test("A known disk needs a fresh choice before any automatic backup", .enabled(if: ProcessInfo.processInfo.environment["BACKUP_GENIUS_TEST_APFS"] != nil))
