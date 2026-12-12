@@ -16,6 +16,10 @@ $diskPart = Join-Path $work 'create.txt'
 
 & $test
 if ($LASTEXITCODE -ne 0) { throw "NTFS tests failed ($LASTEXITCODE)" }
+if ($MacFixture -and $MacSetFixture) {
+    & $test --inspect-swift $MacFixture $MacSetFixture
+    if ($LASTEXITCODE -ne 0) { throw 'Read-only inspection of Swift backup fixtures failed' }
+}
 if ($Benchmark) {
     New-Item -ItemType Directory -Force "$PSScriptRoot/../dist" | Out-Null
     & $test --benchmark 100000 ([System.IO.Path]::GetTempPath()) "$PSScriptRoot/../dist/performance-NTFS-$Architecture.json"

@@ -7,7 +7,9 @@ class RestorePointStore {
 public:
     explicit RestorePointStore(Repository&, Fault = {});
     Json list(Time at = now()) const;
-    Json capture(const std::function<void(size_t)>& read = {}, const std::function<void(size_t)>& write = {}, const std::function<void()>& checkCancellation = {});
+    Json capture(const std::function<void(size_t)>& read = {}, const std::function<void(size_t)>& write = {},
+                 const std::function<void()>& checkCancellation = {},
+                 const std::function<bool(const std::string&)>& beginEntry = {}, const std::function<void()>& endEntry = {});
     void restore(std::string_view id, const Tree&, std::string_view root);
     void prune(Time at = now());
 private:

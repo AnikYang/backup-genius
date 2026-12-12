@@ -11,7 +11,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
-#include <winsqlite3.h>
+#include <sqlite3.h>
 #else
 #include <fcntl.h>
 #include <sqlite3.h>
@@ -163,7 +163,9 @@ Index::Index(const fs::path& filename) {
         require(status == SQLITE_OK, "无法打开本地 SQLite 索引");
         sql("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=3000;"
             "CREATE TABLE IF NOT EXISTS cache (bucket TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,"
-            " PRIMARY KEY(bucket,key)) WITHOUT ROWID;");
+            " PRIMARY KEY(bucket,key)) WITHOUT ROWID;"
+            "CREATE TABLE IF NOT EXISTS run_changes (run TEXT NOT NULL, gen INTEGER NOT NULL, ordinal INTEGER NOT NULL,"
+            " kind TEXT NOT NULL, path TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(run,gen,ordinal)) WITHOUT ROWID;");
     } catch (...) { if (db_) sqlite3_close(db_); throw; }
 }
 Index::~Index() {
@@ -211,6 +213,26 @@ Records Index::below(std::string_view bucket, std::string_view path) {
               [&](sqlite3_stmt* stmt) { values.emplace(textColumn(stmt, 0), Json::parse(textColumn(stmt, 1))); });
     return values;
 }
+void Index::putRunChange(std::string_view run, int64_t generation, size_t ordinal, const Json& event) {
+    const auto data = event.dump();
+    const auto kind = event.at("kind").get<std::string>();
+    const auto searchPath = folded(event.at("path").get<std::string>());
+    statement("INSERT OR REPLACE INTO run_changes VALUES(?,?,?,?,?,?)",
+              {run, std::to_string(generation), std::to_string(ordinal), kind, searchPath, data}, {});
+}
+Json Index::runChanges(std::string_view run, std::string_view kind, std::string_view query, int64_t offset, int64_t limit) {
+    const auto search = folded(query);
+    int64_t total = 0;
+    auto rows = Json::array();
+    statement("SELECT count(*) FROM run_changes WHERE run=? AND (?='' OR kind=?) AND instr(path,?)>0",
+              {run, kind, kind, search}, [&](sqlite3_stmt* row) { total = sqlite3_column_int64(row, 0); });
+    statement("SELECT payload FROM run_changes WHERE run=? AND (?='' OR kind=?) AND instr(path,?)>0"
+              " ORDER BY gen DESC, ordinal DESC LIMIT ? OFFSET ?",
+              {run, kind, kind, search, std::to_string(std::clamp(limit, int64_t{1}, int64_t{500})),
+               std::to_string(std::max(offset, int64_t{0}))},
+              [&](sqlite3_stmt* row) { rows.push_back(Json::parse(textColumn(row, 0))); });
+    return {{"total", total}, {"rows", rows}};
+}
 int64_t Index::count(std::string_view bucket) {
     int64_t count{};
     statement("SELECT count(*) FROM cache WHERE bucket=?", {bucket}, [&](sqlite3_stmt* stmt) { count = sqlite3_column_int64(stmt, 0); });
@@ -232,6 +254,53 @@ void Index::transaction(const std::function<void()>& run) {
     sql("BEGIN IMMEDIATE");
     try { run(); sql("COMMIT"); }
     catch (...) { sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr); throw; }
+}
+
+Json beginRun(Index& index, const Json& tag) {
+    const auto id = identifier(tag.at("id"));
+    auto value = index.get("run", id);
+    if (value.is_null()) {
+        value = {{"id", id}, {"started", encodeTime(eventTime(tag.at("started")))},
+                 {"outcome", "unconfirmed"}, {"added", 0}, {"updated", 0}, {"issues", 0}};
+        index.put("run", id, value);
+    }
+    return value;
+}
+void finishRun(Index& index, const Json& tag, std::string_view outcome, int64_t issues, double seconds) {
+    auto run = beginRun(index, tag);
+    run["outcome"] = outcome;
+    run["finished"] = encodeTime(now());
+    run["issues"] = issues;
+    if (outcome == "completed") run["elapsed"] = seconds;
+    index.put("run", identifier(run.at("id")), run);
+}
+
+namespace {
+void ingestRun(Index& index, const Json& batch) {
+    const bool tagged = exists(batch, "run");
+    const auto generation = integer(batch.at("generation"));
+    auto run = tagged ? beginRun(index, batch.at("run")) : Json{};
+    const auto id = tagged ? identifier(run.at("id")) : std::string{};
+    auto latest = index.get("meta", "lastCommitTime");
+    for (size_t i = 0; i < batch.at("edits").size(); ++i) {
+        const auto& edit = batch.at("edits")[i];
+        if (!exists(edit, "activity")) continue;
+        auto event = edit.at("activity");
+        const auto at = eventTime(event.at("date"));
+        const auto before = latest.is_null() ? Time{} : decodeTime(latest);
+        if (latest.is_null() || std::tie(at.seconds, at.nanoseconds) > std::tie(before.seconds, before.nanoseconds))
+            latest = encodeTime(at);
+        if (!tagged || !exists(edit, "next") || edit.at("next").at("source").at("kind") == "directory") continue;
+        const auto kind = event.at("kind").get<std::string>();
+        if (kind != "added" && kind != "updated") continue;
+        event["date"] = encodeTime(at);
+        index.putRunChange(id, generation, i, event);
+        run[kind] = integer(run.at(kind)) + 1;
+    }
+    if (tagged) index.put("run", id, run);
+    if (!latest.is_null()) index.put("meta", "lastCommitTime", latest);
+    index.put("meta", "runGeneration", generation);
+}
 }
 
 Tree Repository::locate(const Tree& folder) {
@@ -277,6 +346,39 @@ Json Repository::readMarker(const Tree& tree) {
         if (exists(value, "initialWriter")) identifier(value.at("initialWriter"));
     }
     return value;
+}
+bool Repository::hasRegistration(const Tree& disk, std::string_view relative) {
+    const auto entry = disk.entry(relative);
+    if (!entry || entry->kind != Kind::directory) return false;
+    if (disk.entry(join(relative, markerPath))) return true;
+    const auto pointerPath = join(relative, identityFile);
+    if (!disk.entry(pointerPath)) return false;
+    const auto pointer = Json::parse(disk.readDocument(pointerPath));
+    require(integer(pointer.at("layout")) == 1, "原目录属于另一份备份");
+    const auto job = identifier(pointer.at("job"));
+    return disk.entry(join(join(storageFolder, job), "job.json")).has_value();
+}
+void Repository::relink(const Tree& target, const Volume& volume, std::string_view previous, std::string_view job) {
+    const Tree disk(volume.mount);
+    auto relative = utf8(target.root().lexically_relative(disk.root()));
+    require(validPath(relative) && !backupControl(relative) && !inside(folded(relative), "$recycle.bin") &&
+            !inside(folded(relative), ".trashes"), "请选择硬盘内的原备份文件夹");
+    if (target.entry(markerPath) || folded(previous) == folded(relative)) {
+        require(identifier(readMarker(target).at("job")) == job, "所选目录属于另一份备份");
+        return;
+    }
+    const auto pointer = Json::parse(target.readDocument(identityFile));
+    require(integer(pointer.at("layout")) == 1 && identifier(pointer.at("job")) == job &&
+            pointer.at("format") == volume.format && folded(pointer.at("folder").get<std::string>()) == folded(previous),
+            "所选目录的配置与原备份不匹配");
+    const auto located = target.withControl(disk.checked(join(storageFolder, job)));
+    FileLease lease(located.checked(join(control, "lock")));
+    require(!disk.entry(previous) && identifier(readMarker(located).at("job")) == job, "原位置仍存在，请先验证原目录");
+    require(!located.entry(pendingPath), "请将此文件夹放回原位置，先恢复未完成的更新");
+    require(Json::parse(target.readDocument(identityFile)) == pointer, "备份配置已改变，请重新选择");
+    auto next = pointer;
+    next["folder"] = relative;
+    located.writeDocument(identityFile, next.dump(), true, stagePath, true);
 }
 Json Repository::create(const Tree& tree, std::string format, std::string writer, bool organized) {
     require(format == "ntfs" || format == "exfat", "目标必须为 NTFS 或 exFAT");
@@ -334,8 +436,10 @@ void Repository::initializeMember(const Tree& disk, std::string_view folder, con
     tree.flushDirectory(control);
     disk.flushDirectory(storageFolder);
 }
-Repository::Repository(Tree target, Index& cache, std::string writer, Fault fault)
-    : tree(locate(target)), index(cache), host(std::move(writer)), lease_(tree.checked(join(control, "lock"))), fault_(std::move(fault)) {}
+Repository::Repository(Tree target, Index& cache, std::string writer, Fault fault, RepositoryAccess access)
+    : tree(locate(target)), index(cache), host(std::move(writer)), access_(access), fault_(std::move(fault)) {
+    if (access_ == RepositoryAccess::write) lease_.emplace(tree.checked(join(control, "lock")));
+}
 Repository::~Repository() = default;
 std::vector<std::pair<int64_t, size_t>> Patch::writes(int64_t size, bool splitFirst) const {
     std::vector<std::pair<int64_t, size_t>> ranges;
@@ -430,6 +534,12 @@ void Repository::open() {
     require(generation >= 0 && static_cast<uint64_t>(generation) <= commits.size(), "硬盘提交记录不完整");
     if (marker.at("version") == 2) require(static_cast<uint64_t>(integer(marker.at("legacyGeneration"))) <= commits.size(), "旧版记录不完整");
     if (generation) require(identifier(readBatch(commitPath(generation)).at("id")) == head, "硬盘提交记录已更改");
+    // Older Windows indexes may already contain the file catalog without the per-run history.
+    const auto runIndex = index.get("meta", "runGeneration");
+    for (auto i = (runIndex.is_null() ? 0 : integer(runIndex)) + 1; i <= generation; ++i) {
+        const auto batch = readBatch(commitPath(i));
+        index.transaction([&] { ingestRun(index, batch); });
+    }
     for (auto i = generation + 1; i <= static_cast<int64_t>(commits.size()); ++i) {
         auto batch = readBatch(commitPath(i));
         require(integer(batch.at("generation")) == i, "备份提交记录不连续");
@@ -437,6 +547,10 @@ void Repository::open() {
         const bool takeover = batch.value("takeover", false);
         if (batch.value("version", 1) == 2 && !takeover) require(incoming == owner, "接管记录与写入者不符");
         replay(batch, incoming == host && !takeover && !index.get("meta", "binding").is_null());
+    }
+    if (access_ == RepositoryAccess::inspect) {
+        tree.check();
+        return;
     }
     if (tree.entry(pendingPath)) {
         require(marker.at("version") == 2, "请先在 Mac 恢复未完成的 v1 事务");
@@ -464,11 +578,33 @@ void Repository::open() {
     clean();
 }
 void Repository::upgrade() {
+    require(access_ == RepositoryAccess::write, "查看模式不允许升级备份");
     if (marker.at("version") == 2) return;
     require(!tree.entry(pendingPath), "请先在 Mac 恢复旧事务");
     Json next = {{"version", 2}, {"job", marker.at("job")}, {"format", marker.at("format")}, {"legacyGeneration", generation}};
     tree.writeDocument(markerPath, next.dump(), true);
     marker = std::move(next);
+}
+void Repository::organize(const Volume& volume) {
+    require(access_ == RepositoryAccess::write, "查看模式不允许调整备份目录");
+    if (tree.separateControl()) return;
+    const Tree disk(volume.mount);
+    const auto relative = utf8(tree.root().lexically_relative(disk.root()));
+    require(validPath(relative) && !backupControl(relative) && !tree.entry(pendingPath),
+            "请选择硬盘内的备份文件夹，并先恢复未完成的更新");
+    const auto job = identifier(marker.at("job"));
+    const auto location = join(storageFolder, job);
+    require(!disk.entry(location), "备份记录位置已被占用");
+    disk.mkdir(storageFolder);
+    disk.hide(storageFolder);
+    const Json pointer{{"layout", 1}, {"job", job}, {"format", marker.at("format")}, {"folder", relative}};
+    if (tree.entry(identityFile))
+        require(Json::parse(tree.readDocument(identityFile)) == pointer, "备份目录已有同名配置文件");
+    else tree.writeDocument(identityFile, pointer.dump(), false, stagePath, true);
+    disk.rename(join(relative, control), location);
+    disk.flushDirectory(relative);
+    disk.flushDirectory(storageFolder);
+    disk.flushDirectory();
 }
 void Repository::claim() {
     auto next = batch();
@@ -486,6 +622,7 @@ Json Repository::batch() const {
 void Repository::commit(Json next, const std::unordered_map<std::string, Patch>& patches, const std::function<void()>& validate,
                         bool align, const std::unordered_map<std::string, std::optional<Stamp>>& expected,
                         const std::function<void(size_t)>& onWrite) {
+    require(access_ == RepositoryAccess::write, "查看模式不允许写入备份");
     tree.check();
     const auto takeover = next.value("takeover", false);
     const auto& edits = next.at("edits");
@@ -688,6 +825,7 @@ void Repository::replay(const Json& batch, bool align) {
             for (const auto& [hash, loc] : index.all("chunk")) if (retired.contains(identifier(loc.at("pack")))) index.remove("chunk", hash);
         }
         index.put("meta", "generation", gen);
+        ingestRun(index, batch);
         index.put("meta", "head", id);
         if (!writer.empty()) index.put("meta", "writer", writer);
     });
@@ -772,6 +910,7 @@ void Repository::clean() {
     }
 }
 void Repository::prune(Time time) {
+    require(access_ == RepositoryAccess::write, "查看模式不允许清理历史");
     if (owner != host || marker.at("version") != 2) return;
     auto next = batch();
     auto versions = index.all("archive");

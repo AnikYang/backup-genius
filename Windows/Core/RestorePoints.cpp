@@ -91,7 +91,9 @@ Json RestorePointStore::list(Time at) const {
     }
     return values;
 }
-Json RestorePointStore::capture(const std::function<void(size_t)>& onRead, const std::function<void(size_t)>& onWrite, const std::function<void()>& checkCancellation) {
+Json RestorePointStore::capture(const std::function<void(size_t)>& onRead, const std::function<void(size_t)>& onWrite,
+                               const std::function<void()>& checkCancellation,
+                               const std::function<bool(const std::string&)>& beginEntry, const std::function<void()>& endEntry) {
     for (const auto& path : {root, root + "/records", root + "/segments", root + "/packs", root + "/clones"}) repo_.tree.mkdir(path);
     if (checkCancellation) checkCancellation();
     if (!points_.empty() && points_.back().value("generation", int64_t{-1}) == repo_.generation) {
@@ -124,8 +126,14 @@ Json RestorePointStore::capture(const std::function<void(size_t)>& onRead, const
         segments.push_back(id);
         changes.clear(); locations.clear(); pack.reset(); packID = uuid(); offset = 0;
     };
+    struct EntryTiming {
+        bool active;
+        const std::function<void()>& complete;
+        ~EntryTiming() { if (active && complete) complete(); }
+    };
     for (const auto& [path, record] : repo_.index.all("file")) {
         if (checkCancellation) checkCancellation();
+        const EntryTiming timing{beginEntry && beginEntry(path), endEntry};
         require(validPath(path), "时间点路径无效");
         seen.insert(path);
         if (record.at("source").at("kind") != "directory") ++count;
@@ -166,6 +174,7 @@ Json RestorePointStore::capture(const std::function<void(size_t)>& onRead, const
         if (changes.size() >= IOProfile::batchSize) flush();
     }
     for (const auto& [path, entry] : entries_) if (!seen.contains(path)) {
+        const EntryTiming timing{beginEntry && beginEntry(path), endEntry};
         changes.push_back({{"path", path}});
         if (changes.size() >= IOProfile::batchSize) flush();
     }
@@ -182,10 +191,15 @@ Json RestorePointStore::capture(const std::function<void(size_t)>& onRead, const
 }
 void RestorePointStore::restore(std::string_view id, const Tree& output, std::string_view folder) {
     auto allowed = list();
-    require(std::any_of(allowed.begin(), allowed.end(), [&](const auto& v) { return v.at("id") == id; }), "时间点已过期或不存在");
+    require(std::any_of(allowed.begin(), allowed.end(), [&](const auto& v) {
+        return v.at("id").template get_ref<const std::string&>() == id;
+    }), "时间点已过期或不存在");
     loadContents();
     Records snapshot;
-    for (const auto& point : points_) { apply(point, snapshot, false); if (point.at("id") == id) break; }
+    for (const auto& point : points_) {
+        apply(point, snapshot, false);
+        if (point.at("id").get_ref<const std::string&>() == id) break;
+    }
     std::vector<std::pair<std::string, Json>> metadata;
     for (const auto& [path, entry] : snapshot) {
         require(representable(path), "此时间点含有 Windows 无法表示的名称，请在 Mac 上恢复");

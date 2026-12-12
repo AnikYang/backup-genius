@@ -6,6 +6,7 @@ $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 
 $deps = Join-Path $PSScriptRoot 'out/deps'
+New-Item -ItemType Directory -Force $deps | Out-Null
 $archive = Join-Path $deps 'nlohmann-json.zip'
 $sha = '5f6132720fb25d0d70bf0742f8397b49a540dcc193e7312a914f6aa49f054810'
 if (!(Test-Path "$deps/nlohmann_json/include/nlohmann/json.hpp")) {
@@ -16,11 +17,26 @@ if (!(Test-Path "$deps/nlohmann_json/include/nlohmann/json.hpp")) {
     }
     Expand-Archive $archive $deps -Force
 }
+$sqlite = Join-Path $deps 'sqlite-amalgamation-3510200'
+if (!(Test-Path -LiteralPath "$sqlite/sqlite3.h")) {
+    # The Windows SDK supplies the system SQLite import library, but not its C header.
+    New-Item -ItemType Directory -Force $sqlite | Out-Null
+    $header = Join-Path $sqlite 'sqlite.h.in'
+    Invoke-WebRequest 'https://raw.githubusercontent.com/sqlite/sqlite/version-3.51.2/src/sqlite.h.in' -OutFile $header
+    if ((Get-FileHash $header -Algorithm SHA256).Hash -ne '30F5A108348EA56B649BEF94B597B4933002AC31A85D3617471B931BF19F9C96') {
+        throw 'SQLite API header checksum mismatch'
+    }
+    $body = Get-Content -LiteralPath $header -Raw
+    $body = $body.Replace('--VERSION-NUMBER--', '3051002').Replace('--VERS--', '3.51.2').Replace('--SOURCE-ID--', 'SQLite 3.51.2 API declarations')
+    [IO.File]::WriteAllText("$sqlite/sqlite3.h", "$body`n#endif /* SQLITE3_H */`n")
+}
 $msbuild = Get-Command msbuild.exe -ErrorAction SilentlyContinue
 if ($msbuild) { $compiler = $msbuild.Source }
 else {
     $vswhere = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft Visual Studio/Installer/vswhere.exe'
-    $compiler = & $vswhere -latest -products '*' -requires Microsoft.Component.MSBuild -find 'MSBuild\Current\Bin\MSBuild.exe' | Select-Object -First 1
+    if (Test-Path -LiteralPath $vswhere) {
+        $compiler = & $vswhere -latest -products '*' -requires Microsoft.Component.MSBuild -find 'MSBuild\Current\Bin\MSBuild.exe' | Select-Object -First 1
+    }
 }
 if (!$compiler) { throw 'Install Visual Studio with Desktop development with C++ and the Windows 11 SDK.' }
 
