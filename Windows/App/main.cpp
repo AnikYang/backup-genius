@@ -20,6 +20,7 @@
 #include <winrt/Microsoft.UI.Xaml.Input.h>
 #include <winrt/Microsoft.UI.Xaml.Markup.h>
 #include <winrt/Microsoft.UI.Xaml.Media.h>
+#include <winrt/Microsoft.UI.Xaml.XamlTypeInfo.h>
 
 #include "../Core/Coordinator.h"
 #include "../Core/BackupInspection.h"
@@ -29,6 +30,7 @@
 #include <ctime>
 #include <deque>
 #include <mutex>
+#include <set>
 #include <thread>
 
 namespace {
@@ -462,7 +464,9 @@ private:
             dialog.Content(scroll);
             if (co_await dialog.ShowAsync() == ContentDialogResult::Primary) {
                 const auto target = report.location;
-                worker_->submit([target](auto& engine) { engine.openExisting(target); });
+                worker_->submit([target, volume = report.volume.id, id = report.id](auto& engine) {
+                    engine.openExisting(target, volume, id);
+                });
             }
         } catch (const hresult_error& e) { error(e.message()); }
         dialogOpen_ = false;
@@ -601,6 +605,8 @@ private:
                         name == L"硬盘检测" ? 4 : name == L"备份轮次" ? 5 : 0;
                 run_.clear();
                 setupRecordFilters();
+                rows_ = bg::Json::array();
+                renderRows();
                 overview_.Visibility(page_ == 0 ? Visibility::Visible : Visibility::Collapsed);
                 records_.Visibility(page_ == 0 || page_ == 4 ? Visibility::Collapsed : Visibility::Visible);
                 diagnostics_.Visibility(page_ == 4 ? Visibility::Visible : Visibility::Collapsed);
@@ -813,6 +819,8 @@ private:
         allRuns_ = button(L"返回备份轮次", [this] {
             run_.clear();
             setupRecordFilters();
+            rows_ = bg::Json::array();
+            renderRows();
             loadRows();
         });
         showChanges_ = button(L"查看文件变更", [this] {
@@ -821,6 +829,8 @@ private:
             run_ = visibleIDs_[row];
             runOffset_ = 0;
             setupRecordFilters();
+            rows_ = bg::Json::array();
+            renderRows();
             loadRows();
         });
         previousChanges_ = button(L"上一页", [this] { runOffset_ = std::max(int64_t{0}, runOffset_ - 200); loadRows(); });
@@ -1009,6 +1019,12 @@ private:
         existingFiles_.SelectedIndex(static_cast<int32_t>(view_.job.existingFiles));
         if (selected && !selected->enabled) { sync_.IsEnabled(false); verify_.IsEnabled(false); }
         rendering_ = false;
+        if (!active && !dialogOpen_ && IsWindowVisible(hwnd_) && view_.selectedDiskConnected &&
+            p.needsTargetSelection && !view_.job.restoreOnly && offeredRestart_.insert(view_.job.id).second) {
+            dispatcher_.TryEnqueue([this, id = view_.job.id] {
+                if (!quitting_ && view_.job.id == id && view_.progress.needsTargetSelection) setup(false);
+            });
+        }
         auto tray = trayData();
         if (trayReady_) Shell_NotifyIconW(NIM_MODIFY, &tray);
         if (recordsPage() && (previousJob != view_.job.id || previous != p.state) && !active) loadRows();
@@ -1469,14 +1485,20 @@ private:
     Button healthCheck_{nullptr}, speedCheck_{nullptr};
     int page_{};
     std::string run_;
+    std::set<std::string> offeredRestart_;
     int64_t runOffset_{}, runTotal_{};
     uint64_t recordsRequest_{};
     bool updatingFilters_{};
     bool trayReady_{}, rendering_{}, dialogOpen_{}, quitting_{}, exiting_{}, diagnosing_{};
 };
 
-struct Program : ApplicationT<Program> {
+struct Program : ApplicationT<Program, Markup::IXamlMetadataProvider> {
     explicit Program(bool startup) : startup_(startup) {}
+    Markup::IXamlType GetXamlType(Windows::UI::Xaml::Interop::TypeName const& type) {
+        return metadata().GetXamlType(type);
+    }
+    Markup::IXamlType GetXamlType(hstring const& name) { return metadata().GetXamlType(name); }
+    com_array<Markup::XmlnsDefinition> GetXmlnsDefinitions() { return metadata().GetXmlnsDefinitions(); }
     void OnLaunched(LaunchActivatedEventArgs const&) {
         try {
             Resources().MergedDictionaries().Append(XamlControlsResources());
@@ -1491,6 +1513,12 @@ struct Program : ApplicationT<Program> {
     }
     bool startup_{};
     std::unique_ptr<BackupWindow> window_;
+private:
+    Markup::IXamlMetadataProvider metadata() {
+        if (!metadata_) metadata_ = XamlTypeInfo::XamlControlsXamlMetaDataProvider();
+        return metadata_;
+    }
+    Markup::IXamlMetadataProvider metadata_{nullptr};
 };
 }
 

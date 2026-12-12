@@ -48,6 +48,7 @@ if (!$TestsOnly) {
     if ($LASTEXITCODE -ne 0) { throw "WinUI build failed ($LASTEXITCODE)" }
     $app = Join-Path $PSScriptRoot "out/$Architecture/app"
     if (!(Test-Path "$app/BackupGenius.exe")) { throw 'Missing WinUI executable' }
+    & "$PSScriptRoot/BuildResources.ps1" -AppDirectory $app
     Copy-Item '../LICENSE' "$app/LICENSE.txt" -Force
     Copy-Item '../README.md' "$app/README.md" -Force
     $runtimeLicense = Join-Path $PSScriptRoot 'out/packages/microsoft.windowsappsdk/2.6.5/license.txt'

@@ -785,6 +785,25 @@ void backupRounds(const fs::path& volume) {
            engine.backupChanges(second, "updated", "SAMPLE", 0).at("total") == 1, "filter by file name and kind");
     expect(engine.typicalDuration().has_value(), "completed rounds can inform time estimates");
 }
+void relinkStandalone(const fs::path& volume) {
+    Fixture f(volume);
+    const Tree source(f.source);
+    write(source, "sample.txt", "a");
+    SyncEngine engine(f.state, {}, true);
+    engine.configure(f.source, f.target, false);
+    expect(engine.sync().state == SyncState::upToDate, "backup before relocating the folder");
+    const auto id = engine.presentation().job.id;
+    engine.disconnect();
+    auto next = f.target.parent_path() / path("bg-moved-" + uuid());
+    fs::rename(f.target, next);
+    f.target = next;
+    engine.refreshConnection();
+    expect(engine.presentation().progress.needsTargetSelection, "recognized volume with missing destination");
+    write(source, "sample.txt", "b");
+    engine.relink(next);
+    expect(engine.presentation().job.id == id && engine.sync().state == SyncState::upToDate, "relink keeps the original job");
+    expect(read(Tree(next), "sample.txt") == "b" && engine.history().size() == 1, "relink verifies contents and retains history");
+}
 
 int entry(std::vector<std::string> args) {
     try {
@@ -802,6 +821,9 @@ int entry(std::vector<std::string> args) {
             restorePoints(volume);
             incremental(volume);
             backupRounds(volume);
+#ifdef _WIN32
+            relinkStandalone(volume);
+#endif
             std::cout << "Interrupted transactions\n" << std::flush;
             for (auto at : {Interruption::prepared, Interruption::firstBlock, Interruption::applied, Interruption::committed})
                 interrupted(volume, at);

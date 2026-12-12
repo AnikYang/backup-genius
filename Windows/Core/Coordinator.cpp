@@ -600,22 +600,28 @@ void BackupCoordinator::confirmSetup(std::string_view id, const std::map<std::st
     for (auto job : all()) job->clearPause();
     sync();
 }
-void BackupCoordinator::openExisting(const fs::path& target) {
+void BackupCoordinator::openExisting(const fs::path& target, std::string_view expectedVolume, std::string_view expectedBackup) {
     start();
     const auto volume = inspect(target);
+    require(expectedVolume.empty() || volume.id == expectedVolume, "硬盘已更换，请重新查看备份盘");
     const Tree disk(volume.mount);
-    if (folded(utf8(target.lexically_normal())) != folded(utf8((volume.mount / path(backupRoot)).lexically_normal()))) {
+    const auto openSingle = [&] {
+        require(expectedBackup.empty() || identifier(Repository::readMarker(Tree(target)).at("job")) == expectedBackup,
+                "备份配置已改变，请重新查看备份盘");
         legacy_->openExisting(target);
         select(legacy_->presentation().job.id);
+    };
+    if (folded(utf8(target.lexically_normal())) != folded(utf8((volume.mount / path(backupRoot)).lexically_normal()))) {
+        openSingle();
         return;
     }
     require(allowInternal_ || volume.external, "请选择外置备份硬盘");
     const auto current = BackupSetStore::read(disk, volume.format);
     if (!current && !disk.entry(setPending)) {
-        legacy_->openExisting(target);
-        select(legacy_->presentation().job.id);
+        openSingle();
         return;
     }
+    require(expectedBackup.empty() || (current && current->id == expectedBackup), "备份配置已改变，请重新查看备份盘");
     if (current && bindings_.contains(current->id))
         require(bindings_.at(current->id).volume == volume.id, "此备份标识已绑定到另一块硬盘");
     auto temporary = current && stores_.contains(current->id) ? nullptr : std::make_unique<BackupSetStore>(volume, fault_);

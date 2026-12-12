@@ -26,7 +26,7 @@ public:
     void volumesDidChange(const std::vector<fs::path>& mounts = {}, bool removed = false);
     SetupPreview previewSetup(const fs::path& disk, const std::vector<fs::path>& sources, std::string_view replacing = {});
     void confirmSetup(std::string_view preview, const std::map<std::string, std::string>& groups, bool automatic, bool eject);
-    void openExisting(const fs::path& target);
+    void openExisting(const fs::path& target, std::string_view expectedVolume = {}, std::string_view expectedBackup = {});
     void relink(const fs::path& target);
     void organize() { selected().organize(); }
     void setExistingFiles(ExistingFiles policy) { selected().setExistingFiles(policy); publish(); }
