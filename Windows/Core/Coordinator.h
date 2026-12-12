@@ -24,9 +24,12 @@ public:
     bool offerGuide();
     void poll();
     void volumesDidChange(const std::vector<fs::path>& mounts = {}, bool removed = false);
-    SetupPreview previewSetup(const fs::path& disk, const std::vector<fs::path>& sources);
+    SetupPreview previewSetup(const fs::path& disk, const std::vector<fs::path>& sources, std::string_view replacing = {});
     void confirmSetup(std::string_view preview, const std::map<std::string, std::string>& groups, bool automatic, bool eject);
-    void openExisting(const fs::path& target);
+    void openExisting(const fs::path& target, std::string_view expectedVolume = {}, std::string_view expectedBackup = {});
+    void relink(const fs::path& target);
+    void organize() { selected().organize(); }
+    void setExistingFiles(ExistingFiles policy) { selected().setExistingFiles(policy); publish(); }
     void select(std::string id);
     void selectDisk(std::string_view disk);
     void setEnabled(bool);
@@ -44,6 +47,10 @@ public:
     Json activities() { return selected().activities(); }
     Json history() { return selected().history(); }
     Json restorePoints() { return selected().restorePoints(); }
+    Json backupRuns() { return selected().backupRuns(); }
+    Json backupChanges(std::string_view id, std::string_view kind, std::string_view query, int64_t offset) {
+        return selected().backupChanges(id, kind, query, offset);
+    }
     TakeoverPreview previewTakeover(const fs::path& folder) { return selected().previewTakeover(folder); }
     void confirmTakeover(std::string_view id, const std::map<std::string, AlignmentChoice>& choices);
     Presentation presentation() const;
@@ -74,7 +81,8 @@ private:
     bool writable(const BackupJob&) const;
     void attach(const BackupSet&, BackupSetStore&);
     void loadEngines(std::string_view set, const Binding&);
-    void finalize(const BackupSet&, const Binding&, const std::vector<BackupJob>&);
+    void finalize(const BackupSet&, const Binding&, const std::vector<BackupJob>&, const Json& replacing = nullptr);
+    void validateReplacement(const Tree&, const Volume&, const Json&);
     void alignFolderName(SyncEngine&);
     void ensureWriter(std::string_view);
     SyncProgress runDisk(std::string_view disk, bool verify, const std::map<std::string, bool>* requests);
@@ -100,6 +108,8 @@ private:
     std::map<std::string, Connection> connections_;
     std::optional<SetupPreview> preview_;
     std::optional<BackupSet> previewSet_;
+    Json previewReplacement_;
+    std::optional<double> followingSeconds_;
     std::atomic_bool paused_{};
     std::atomic<SyncEngine*> active_{};
     bool busy_{};

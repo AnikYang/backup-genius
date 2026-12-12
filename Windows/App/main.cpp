@@ -7,6 +7,7 @@
 #include <shlobj.h>
 #include <shellapi.h>
 #include <microsoft.ui.xaml.window.h>
+#undef GetCurrentTime
 
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
@@ -19,13 +20,17 @@
 #include <winrt/Microsoft.UI.Xaml.Input.h>
 #include <winrt/Microsoft.UI.Xaml.Markup.h>
 #include <winrt/Microsoft.UI.Xaml.Media.h>
+#include <winrt/Microsoft.UI.Xaml.XamlTypeInfo.h>
 
 #include "../Core/Coordinator.h"
+#include "../Core/BackupInspection.h"
+#include "DriveArtwork.h"
 #include <algorithm>
 #include <condition_variable>
 #include <ctime>
 #include <deque>
 #include <mutex>
+#include <set>
 #include <thread>
 
 namespace {
@@ -61,17 +66,17 @@ std::wstring quantity(int64_t bytes) {
     return {};
 }
 
-std::wstring backupTiming(const bg::SyncProgress& progress) {
+std::wstring backupTiming(const bg::SyncProgress& progress, std::optional<double> following) {
     const auto rate = progress.writeBytesPerSecond ?
         quantity(static_cast<int64_t>(std::clamp(*progress.writeBytesPerSecond, 0.0, 1e18))) + L"/s" : L"测量中";
-    auto text = L"写入速度 " + rate + L" · ";
-    if (progress.processed >= progress.planned) return text + L"正在收尾";
+    const auto text = (progress.state == bg::SyncState::savingPoint ? L"归档写入 " : L"写入速度 ") + rate + L" · ";
     if (!progress.estimatedSecondsRemaining) return text + L"剩余时间估算中";
-    const auto seconds = static_cast<int64_t>(std::clamp(*progress.estimatedSecondsRemaining + 1, 1.0, 31536000.0));
-    text += L"当前同步阶段约剩 ";
-    if (seconds >= 3600) return text + std::to_wstring(seconds / 3600) + L" 小时 " + std::to_wstring(seconds / 60 % 60) + L" 分钟";
-    if (seconds >= 60) return text + std::to_wstring(seconds / 60) + L" 分钟 " + std::to_wstring(seconds % 60) + L" 秒";
-    return text + std::to_wstring(seconds) + L" 秒";
+    const auto seconds = static_cast<int64_t>(std::ceil(std::clamp(*progress.estimatedSecondsRemaining + following.value_or(0), 1.0, 31536000.0)));
+    std::wstring duration;
+    if (seconds >= 3600) duration = std::to_wstring(seconds / 3600) + L" 小时 " + std::to_wstring(seconds / 60 % 60) + L" 分钟";
+    else if (seconds >= 60) duration = std::to_wstring((seconds + 30) / 60) + L" 分钟";
+    else duration = std::to_wstring(seconds) + L" 秒";
+    return text + (following ? L"本轮备份约剩 " + duration : L"本文件夹约剩 " + duration + L"，其余待估算");
 }
 std::wstring timestamp(const bg::Json& date) {
     auto time = bg::eventTime(date);
@@ -91,11 +96,13 @@ std::wstring_view title(bg::SyncState state) {
     case S::checking: return L"正在检查变化";
     case S::syncing: return L"正在同步";
     case S::recovering: return L"正在恢复或对齐文件";
+    case S::savingPoint: return L"正在保存备份时间点";
     case S::verifying: return L"正在校验备份";
     case S::upToDate: return L"已同步";
     case S::paused: return L"备份已暂停";
     case S::needsAttention: return L"需要处理";
     case S::takeoverRequired: return L"等待接管";
+    case S::ejected: return L"已安全推出";
     }
     return L"备份";
 }
@@ -110,7 +117,8 @@ std::wstring_view kind(std::string_view kind) {
 }
 bool busy(bg::SyncState state) {
     using S = bg::SyncState;
-    return state == S::checking || state == S::verifying || state == S::syncing || state == S::recovering;
+    return state == S::checking || state == S::verifying || state == S::syncing ||
+           state == S::recovering || state == S::savingPoint;
 }
 TextBlock label(std::wstring_view value, double size = 14) {
     TextBlock text;
@@ -132,13 +140,18 @@ bg::fs::path localData() {
     CoTaskMemFree(directory);
     return path / L"Backup Genius";
 }
-std::vector<bg::fs::path> selectFolders(HWND hwnd, std::wstring_view title, bool multiple) {
+std::vector<bg::fs::path> selectFolders(HWND hwnd, std::wstring_view title, bool multiple, const bg::fs::path& initial = {}) {
     auto picker = create_instance<IFileOpenDialog>(CLSID_FileOpenDialog);
     check_hresult(picker->SetTitle(hstring(title).c_str()));
     DWORD options{};
     check_hresult(picker->GetOptions(&options));
     check_hresult(picker->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST |
                                     (multiple ? FOS_ALLOWMULTISELECT : 0)));
+    if (!initial.empty()) {
+        com_ptr<IShellItem> folder;
+        if (SUCCEEDED(SHCreateItemFromParsingName(initial.c_str(), nullptr, IID_PPV_ARGS(folder.put()))))
+            picker->SetFolder(folder.get());
+    }
     auto result = picker->Show(hwnd);
     if (result == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return {};
     check_hresult(result);
@@ -157,8 +170,8 @@ std::vector<bg::fs::path> selectFolders(HWND hwnd, std::wstring_view title, bool
     }
     return paths;
 }
-bg::fs::path selectFolder(HWND hwnd, std::wstring_view title) {
-    auto paths = selectFolders(hwnd, title, false);
+bg::fs::path selectFolder(HWND hwnd, std::wstring_view title, const bg::fs::path& initial = {}) {
+    auto paths = selectFolders(hwnd, title, false, initial);
     return paths.empty() ? bg::fs::path{} : std::move(paths.front());
 }
 bool startupEnabled() {
@@ -258,7 +271,12 @@ public:
         worker_->submit([this, atLogin](bg::BackupCoordinator& engine) {
             engine.start();
             engine.poll();
-            if (!atLogin && engine.offerGuide()) dispatcher_.TryEnqueue([this] { setup(false); });
+            const auto detected = bg::findBackupLocations();
+            const auto guide = !atLogin && detected.empty() && engine.offerGuide();
+            dispatcher_.TryEnqueue([this, detected, guide] {
+                showLocations(detected);
+                if (guide) setup(false);
+            });
         });
         render({});
         window_.Activate();
@@ -290,7 +308,7 @@ private:
             if (message == self->taskbarCreated_) self->addTray();
             if (self->worker_ && ((message == WM_POWERBROADCAST && w == PBT_APMRESUMEAUTOMATIC) ||
                                   (message == WM_DEVICECHANGE && w == DBT_DEVNODES_CHANGED))) {
-                self->worker_->submit([](auto& engine) { engine.volumesDidChange(); });
+                self->worker_->submit([self](auto& engine) { engine.volumesDidChange(); self->discover(); });
             }
             if (message == WM_DEVICECHANGE && self->worker_ && l && (w == DBT_DEVICEARRIVAL || w == DBT_DEVICEREMOVECOMPLETE)) {
                 const auto* event = reinterpret_cast<const DEV_BROADCAST_HDR*>(l);
@@ -302,8 +320,9 @@ private:
                         root[0] += static_cast<wchar_t>(i);
                         mounts.emplace_back(root);
                     }
-                    self->worker_->submit([mounts = std::move(mounts), removed = w == DBT_DEVICEREMOVECOMPLETE](auto& engine) {
+                    self->worker_->submit([self, mounts = std::move(mounts), removed = w == DBT_DEVICEREMOVECOMPLETE](auto& engine) {
                         engine.volumesDidChange(mounts, removed);
+                        self->discover();
                     });
                 }
             }
@@ -354,7 +373,7 @@ private:
         const auto prompts = view_.backupPrompts;
         AppendMenuW(menu, MF_STRING, 1, L"打开 Backup Genius");
         if (view_.progress.state == bg::SyncState::syncing && view_.progress.planned > 0)
-            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, backupTiming(view_.progress).c_str());
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, backupTiming(view_.progress, view_.followingSeconds).c_str());
         AppendMenuW(menu, MF_STRING | (view_.job.id.empty() || view_.job.restoreOnly ? MF_GRAYED : 0), 2,
                     view_.progress.state == bg::SyncState::paused ? L"继续备份" : L"暂停备份");
         AppendMenuW(menu, MF_STRING | (view_.volume || view_.selectedDiskConnected ? 0 : MF_GRAYED), 3, L"安全推出");
@@ -382,6 +401,101 @@ private:
     void respond(std::string id, bool backup) {
         worker_->submit([id = std::move(id), backup](auto& engine) { engine.respondToBackupPrompt(id, backup); });
     }
+    void discover() {
+        auto locations = bg::findBackupLocations();
+        dispatcher_.TryEnqueue([this, locations = std::move(locations)] { showLocations(locations); });
+    }
+    void showLocations(const std::vector<bg::BackupLocation>& locations) {
+        detectedBackups_.Children().Clear();
+        for (const auto& disk : locations) {
+            detectedBackups_.Children().Append(button(L"查看 " + wide(disk.name) + L" 的备份…",
+                [this, path = disk.path] { inspectDisk(path); }));
+        }
+    }
+    void inspectDisk(const bg::fs::path& path) {
+        if (dialogOpen_ || path.empty()) return;
+        dialogOpen_ = true;
+        worker_->submit([this, path](auto&) {
+            try {
+                auto result = bg::inspectBackup(path);
+                dispatcher_.TryEnqueue([this, result = std::move(result)] { showInspection(result); });
+            } catch (const std::exception& e) {
+                dispatcher_.TryEnqueue([this, message = std::string(e.what())] {
+                    dialogOpen_ = false;
+                    error(wide(message));
+                });
+            }
+        });
+    }
+    fire_and_forget showInspection(bg::BackupInspection report) {
+        try {
+            ContentDialog dialog;
+            dialog.XamlRoot(root_.XamlRoot());
+            dialog.Title(box_value(hstring(L"备份盘 · " + wide(report.volume.label))));
+            dialog.CloseButtonText(L"关闭");
+            if (!report.location.empty()) dialog.PrimaryButtonText(L"打开已有备份…");
+            StackPanel details;
+            details.Spacing(10);
+            details.Children().Append(label(report.location.wstring() + L" · " + wide(report.volume.format)));
+            if (report.layout == 2) {
+                details.Children().Append(label(L"目录映射版本 " + std::to_wstring(report.revision)));
+                if (report.pendingLayout) details.Children().Append(label(L"有一项目录调整等待恢复。此处显示最后已发布的映射。"));
+            }
+            if (!report.id.empty()) details.Children().Append(label(L"备份标识  " + wide(report.id), 12));
+            for (const auto& member : report.members) {
+                details.Children().Append(label(wide(member.folder) + (member.enabled ? L"" : L" · 已停用"), 17));
+                if (!member.issue.empty()) {
+                    details.Children().Append(label(wide(member.issue)));
+                    continue;
+                }
+                details.Children().Append(label(L"协议 v" + std::to_wstring(member.protocol) + L" · 已提交代次 " +
+                    std::to_wstring(member.generation) + L" · " + std::to_wstring(member.files) + L" 个文件"));
+                details.Children().Append(label(std::to_wstring(member.points) + L" 个时间点 · " +
+                    std::to_wstring(member.versions) + L" 个保留的文件版本"));
+                if (member.lastPoint) details.Children().Append(label(L"最近时间点  " + timestamp(bg::encodeTime(*member.lastPoint))));
+                else if (member.lastCommit) details.Children().Append(label(L"最近记录  " + timestamp(bg::encodeTime(*member.lastCommit))));
+                if (member.pending) details.Children().Append(label(member.protocol == 1 ?
+                    L"有未完成的 v1 写入，请接回 Mac 恢复。" : L"有未完成的写入。打开备份时可恢复到最后提交状态。"));
+                if (member.macOnly) details.Children().Append(label(std::to_wstring(member.macOnly) + L" 个名称或链接需要在 Mac 上恢复"));
+            }
+            ScrollViewer scroll;
+            scroll.MaxHeight(440);
+            scroll.Content(details);
+            dialog.Content(scroll);
+            if (co_await dialog.ShowAsync() == ContentDialogResult::Primary) {
+                const auto target = report.location;
+                worker_->submit([target, volume = report.volume.id, id = report.id](auto& engine) {
+                    engine.openExisting(target, volume, id);
+                });
+            }
+        } catch (const hresult_error& e) { error(e.message()); }
+        dialogOpen_ = false;
+    }
+    void syncNow() {
+        if (view_.progress.needsTargetSelection && !view_.job.restoreOnly) setup(false);
+        else worker_->submit([](auto& engine) { engine.sync(); });
+    }
+    void relink() {
+        try {
+            auto target = selectFolder(hwnd_, L"选择含有原备份配置的文件夹");
+            if (!target.empty()) worker_->submit([target](auto& engine) { engine.relink(target); });
+        } catch (const hresult_error& e) { error(e.message()); }
+    }
+    fire_and_forget organize() {
+        if (dialogOpen_) co_return;
+        dialogOpen_ = true;
+        try {
+            ContentDialog dialog;
+            dialog.XamlRoot(root_.XamlRoot());
+            dialog.Title(box_value(L"整理备份目录"));
+            dialog.Content(label(L"将记录移到当前硬盘根目录的隐藏位置。最新副本和历史会保留。"));
+            dialog.PrimaryButtonText(L"整理");
+            dialog.CloseButtonText(L"取消");
+            if (co_await dialog.ShowAsync() == ContentDialogResult::Primary)
+                worker_->submit([](auto& engine) { engine.organize(); });
+        } catch (const hresult_error& e) { error(e.message()); }
+        dialogOpen_ = false;
+    }
     void error(std::wstring_view message) {
         alert_.Title(L"需要处理");
         alert_.Severity(InfoBarSeverity::Warning);
@@ -397,7 +511,8 @@ private:
         nav.IsSettingsVisible(false);
         nav.IsBackButtonVisible(NavigationViewBackButtonVisible::Collapsed);
         for (const auto& [name, icon] : std::vector<std::pair<const wchar_t*, Symbol>>{
-            {L"备份", Symbol::Save}, {L"活动记录", Symbol::List}, {L"历史版本", Symbol::Clock}, {L"时间点", Symbol::Calendar}, {L"硬盘检测", Symbol::Repair}}) {
+            {L"备份", Symbol::Save}, {L"活动记录", Symbol::List}, {L"备份轮次", Symbol::ViewAll},
+            {L"历史版本", Symbol::Clock}, {L"时间点", Symbol::Calendar}, {L"硬盘检测", Symbol::Repair}}) {
             NavigationViewItem item;
             item.Content(box_value(hstring(name)));
             item.Icon(SymbolIcon(icon));
@@ -436,13 +551,14 @@ private:
             else commands.PrimaryCommands().Append(b);
             return b;
         };
-        sync_ = command(L"立即同步", Symbol::Sync, [this] { worker_->submit([](auto& e) { e.sync(); }); });
+        sync_ = command(L"立即同步", Symbol::Sync, [this] { syncNow(); });
         pause_ = command(L"暂停", Symbol::Pause, [this] { pause(); });
         eject_ = command(L"安全推出", Symbol::Upload, [this] { eject(); });
         setup_ = command(L"新手引导…", Symbol::Setting, [this] { setup(false); }, true);
-        open_ = command(L"打开已有备份…", Symbol::OpenFile, [this] { setup(true); }, true);
+        open_ = command(L"查看备份盘…", Symbol::OpenFile, [this] { setup(true); }, true);
         verify_ = command(L"完整校验", Symbol::Find, [this] { worker_->submit([](auto& e) { e.sync(true); }); }, true);
         takeover_ = command(L"预览接管…", Symbol::Switch, [this] { takeover(); }, true);
+        organize_ = command(L"整理备份目录…", Symbol::Folder, [this] { organize(); }, true);
         command(L"退出", Symbol::Cancel, [this] { quit(); }, true);
         page.Children().Append(commands);
         alert_ = InfoBar();
@@ -485,17 +601,23 @@ private:
         nav.SelectionChanged([this](NavigationView const&, NavigationViewSelectionChangedEventArgs const& args) {
             if (auto item = args.SelectedItem().try_as<NavigationViewItem>()) {
                 auto name = unbox_value<hstring>(item.Content());
-                page_ = name == L"活动记录" ? 1 : name == L"历史版本" ? 2 : name == L"时间点" ? 3 : name == L"硬盘检测" ? 4 : 0;
+                page_ = name == L"活动记录" ? 1 : name == L"历史版本" ? 2 : name == L"时间点" ? 3 :
+                        name == L"硬盘检测" ? 4 : name == L"备份轮次" ? 5 : 0;
+                run_.clear();
+                setupRecordFilters();
+                rows_ = bg::Json::array();
+                renderRows();
                 overview_.Visibility(page_ == 0 ? Visibility::Visible : Visibility::Collapsed);
                 records_.Visibility(page_ == 0 || page_ == 4 ? Visibility::Collapsed : Visibility::Visible);
                 diagnostics_.Visibility(page_ == 4 ? Visibility::Visible : Visibility::Collapsed);
-                recordTitle_.Text(page_ == 3 ? L"完整备份时间点" : page_ == 2 ? L"历史版本" : L"活动记录");
-                search_.Visibility(page_ == 3 ? Visibility::Collapsed : Visibility::Visible);
-                changeKind_.Visibility(page_ == 3 ? Visibility::Collapsed : Visibility::Visible);
+                recordTitle_.Text(page_ == 5 ? L"备份轮次" : page_ == 3 ? L"完整备份时间点" :
+                                  page_ == 2 ? L"历史版本" : L"活动记录");
+                search_.Visibility(page_ == 3 || page_ == 5 ? Visibility::Collapsed : Visibility::Visible);
+                changeKind_.Visibility(search_.Visibility());
                 restoreSelected_.Content(box_value(hstring(page_ == 3 ? L"恢复此时间点…" : L"恢复所选版本…")));
                 restoreSelected_.Visibility(page_ == 2 || page_ == 3 ? Visibility::Visible : Visibility::Collapsed);
                 restoreCurrent_.Visibility(page_ == 2 ? Visibility::Visible : Visibility::Collapsed);
-                if (page_ > 0 && page_ < 4) loadRows();
+                if (recordsPage()) loadRows();
             }
         });
     }
@@ -515,25 +637,40 @@ private:
         AutomationProperties::SetName(statusProgress_, L"同步进度");
         route_ = label(L"", 16);
         metrics_ = label(L"");
+        content.Children().Append(artwork::interactiveDrive());
+        detectedBackups_ = StackPanel();
+        detectedBackups_.Spacing(6);
+        content.Children().Append(detectedBackups_);
         content.Children().Append(status_);
         content.Children().Append(detail_);
         content.Children().Append(statusProgress_);
         content.Children().Append(timing_);
         content.Children().Append(route_);
         content.Children().Append(metrics_);
-        StackPanel actions;
+        VariableSizedWrapGrid actions;
         actions.Orientation(Orientation::Horizontal);
-        actions.Spacing(10);
         configureButton_ = button(L"新手引导…", [this] { setup(false); });
-        existingButton_ = button(L"打开已有备份…", [this] { setup(true); });
+        existingButton_ = button(L"查看备份盘…", [this] { setup(true); });
+        relinkButton_ = button(L"找回原备份…", [this] { relink(); });
         takeoverButton_ = button(L"预览接管…", [this] { takeover(); });
         explorer_ = button(L"在文件资源管理器中打开", [this] { explore(view_.job.target); });
         actions.Children().Append(configureButton_);
         actions.Children().Append(existingButton_);
         actions.Children().Append(takeoverButton_);
+        actions.Children().Append(relinkButton_);
         actions.Children().Append(explorer_);
         content.Children().Append(actions);
         content.Children().Append(label(L"旧版保留 30 天"));
+        existingFiles_ = ComboBox();
+        existingFiles_.Header(box_value(L"目标中已有同名文件"));
+        for (const auto* policy : {L"保留未管理的文件", L"只沿用内容一致的文件", L"按源文件更新并保留旧版"})
+            existingFiles_.Items().Append(box_value(hstring(policy)));
+        existingFiles_.SelectionChanged([this](auto&&, auto&&) {
+            const auto choice = existingFiles_.SelectedIndex();
+            if (!rendering_ && choice >= 0)
+                worker_->submit([choice](auto& e) { e.setExistingFiles(static_cast<bg::ExistingFiles>(choice)); });
+        });
+        content.Children().Append(existingFiles_);
         askOnConnect_ = ToggleSwitch();
         askOnConnect_.Header(box_value(L"连接已登记硬盘时询问"));
         askOnConnect_.Toggled([this](auto&&, auto&&) {
@@ -660,14 +797,14 @@ private:
         search_ = TextBox();
         search_.PlaceholderText(L"按路径搜索");
         AutomationProperties::SetName(search_, L"搜索记录");
-        search_.TextChanged([this](auto&&, auto&&) { renderRows(); });
+        search_.TextChanged([this](auto&&, auto&&) { filterRecords(); });
         header.Children().Append(search_);
         changeKind_ = ComboBox();
         AutomationProperties::SetName(changeKind_, L"筛选变更类型");
         for (const auto* value : {L"全部", L"新增", L"修改", L"移动", L"删除", L"失败"})
             changeKind_.Items().Append(box_value(hstring(value)));
         changeKind_.SelectedIndex(0);
-        changeKind_.SelectionChanged([this](auto&&, auto&&) { renderRows(); });
+        changeKind_.SelectionChanged([this](auto&&, auto&&) { filterRecords(); });
         header.Children().Append(changeKind_);
         StackPanel controls;
         controls.Orientation(Orientation::Horizontal);
@@ -679,11 +816,38 @@ private:
         restoreCurrent_ = button(L"恢复当前备份…", [this] { restore({}); });
         controls.Children().Append(restoreSelected_);
         controls.Children().Append(restoreCurrent_);
+        allRuns_ = button(L"返回备份轮次", [this] {
+            run_.clear();
+            setupRecordFilters();
+            rows_ = bg::Json::array();
+            renderRows();
+            loadRows();
+        });
+        showChanges_ = button(L"查看文件变更", [this] {
+            const auto row = list_.SelectedIndex();
+            if (row < 0 || static_cast<size_t>(row) >= visibleIDs_.size()) return;
+            run_ = visibleIDs_[row];
+            runOffset_ = 0;
+            setupRecordFilters();
+            rows_ = bg::Json::array();
+            renderRows();
+            loadRows();
+        });
+        previousChanges_ = button(L"上一页", [this] { runOffset_ = std::max(int64_t{0}, runOffset_ - 200); loadRows(); });
+        nextChanges_ = button(L"下一页", [this] { runOffset_ += 200; loadRows(); });
+        changeCount_ = label(L"", 12);
+        changeCount_.Visibility(Visibility::Collapsed);
+        for (const auto& action : {allRuns_, showChanges_, previousChanges_, nextChanges_}) {
+            action.Visibility(Visibility::Collapsed);
+            controls.Children().Append(action);
+        }
+        controls.Children().Append(changeCount_);
         header.Children().Append(controls);
         records_.Children().Append(header);
         list_ = ListView();
         list_.SelectionMode(ListViewSelectionMode::Single);
         list_.SelectionChanged([this](auto&&, auto&&) {
+            showChanges_.IsEnabled(list_.SelectedIndex() >= 0);
             restoreSelected_.IsEnabled(list_.SelectedIndex() >= 0 && (view_.volume || view_.selectedDiskConnected) &&
                                        !view_.busy && !busy(view_.progress.state));
         });
@@ -703,7 +867,9 @@ private:
         }
         if (previousDisk != view_.job.volume)
             diagnosticText_.Text(L"连接当前所选的备份硬盘后，可读取健康信息或进行性能检测。");
-        if (previousJob != view_.job.id && page_ > 0 && page_ < 4) {
+        if (previousJob != view_.job.id && recordsPage()) {
+            run_.clear();
+            setupRecordFilters();
             rows_.clear();
             renderRows();
         }
@@ -753,14 +919,13 @@ private:
                 (p.sourceNeedsScan ? L"，需要补充核对" : L"，硬盘断开时继续记录");
         detail_.Text(text);
         statusProgress_.Visibility(busy(p.state) ? Visibility::Visible : Visibility::Collapsed);
-        const bool savingPoint = p.message == "正在保存备份时间点";
-        const bool determinate = p.state == S::syncing && p.planned > 0 && !savingPoint;
+        const bool savingPoint = p.state == S::savingPoint;
+        const bool determinate = p.state == S::syncing && p.planned > 0;
         statusProgress_.IsIndeterminate(busy(p.state) && !determinate);
         if (determinate) statusProgress_.Value(100.0 * p.processed / p.planned);
         const bool estimating = p.state == S::checking || p.state == S::verifying;
         timing_.Visibility(determinate || estimating || savingPoint ? Visibility::Visible : Visibility::Collapsed);
-        if (savingPoint) timing_.Text(L"归档写入 " + (p.writeBytesPerSecond ? quantity(static_cast<int64_t>(*p.writeBytesPerSecond)) + L"/s" : L"测量中") + L" · 剩余时间估算中");
-        else if (determinate) timing_.Text(hstring(backupTiming(p)));
+        if (determinate || savingPoint) timing_.Text(hstring(backupTiming(p, view_.followingSeconds)));
         else if (estimating) timing_.Text(L"剩余时间估算中");
         route_.Text(configured ? (view_.job.restoreOnly ? L"已有备份" : view_.job.source.wstring()) + L"\n↓\n" + view_.job.target.wstring() : L"");
         metrics_.Text(configured ? L"已管理 " + std::to_wstring(p.tracked) + L" 项  ·  最新副本写入 " +
@@ -789,6 +954,12 @@ private:
         setup_.IsEnabled(!active);
         open_.IsEnabled(!active);
         takeover_.IsEnabled(connected && !active);
+        organize_.IsEnabled(connected && !active && view_.job.set.empty() && p.state != S::takeoverRequired);
+        relinkButton_.Visibility(p.needsTargetSelection && view_.job.set.empty() ? Visibility::Visible : Visibility::Collapsed);
+        relinkButton_.IsEnabled(!active);
+        configureButton_.Content(box_value(hstring(p.needsTargetSelection && !view_.job.restoreOnly ?
+            L"将此硬盘重新设为备份盘…" : L"新手引导…")));
+        sync_.Label(p.needsTargetSelection ? L"重新设置…" : L"立即同步");
         configureButton_.Visibility(!configured ? Visibility::Visible : Visibility::Collapsed);
         existingButton_.Visibility(!configured ? Visibility::Visible : Visibility::Collapsed);
         takeoverButton_.Visibility(connected && (p.state == S::takeoverRequired || view_.job.restoreOnly) ? Visibility::Visible : Visibility::Collapsed);
@@ -843,11 +1014,20 @@ private:
         sourceDiskType_.IsEnabled(!active);
         sourceDiskType_.SelectedIndex(choice(view_.sourceMediumOverride));
         automatic_.IsOn(configured && view_.job.automatic);
+        existingFiles_.Visibility(configured && !view_.job.restoreOnly ? Visibility::Visible : Visibility::Collapsed);
+        existingFiles_.IsEnabled(!active);
+        existingFiles_.SelectedIndex(static_cast<int32_t>(view_.job.existingFiles));
         if (selected && !selected->enabled) { sync_.IsEnabled(false); verify_.IsEnabled(false); }
         rendering_ = false;
+        if (!active && !dialogOpen_ && IsWindowVisible(hwnd_) && view_.selectedDiskConnected &&
+            p.needsTargetSelection && !view_.job.restoreOnly && offeredRestart_.insert(view_.job.id).second) {
+            dispatcher_.TryEnqueue([this, id = view_.job.id] {
+                if (!quitting_ && view_.job.id == id && view_.progress.needsTargetSelection) setup(false);
+            });
+        }
         auto tray = trayData();
         if (trayReady_) Shell_NotifyIconW(NIM_MODIFY, &tray);
-        if (page_ > 0 && page_ < 4 && (previousJob != view_.job.id || previous != p.state) && !active) loadRows();
+        if (recordsPage() && (previousJob != view_.job.id || previous != p.state) && !active) loadRows();
     }
     void renderDisks() {
         std::vector<std::string> ids, labels;
@@ -896,15 +1076,62 @@ private:
             }
         });
     }
+    bool recordsPage() const { return page_ > 0 && page_ != 4; }
+    void updateRunControls() {
+        const bool changes = page_ == 5 && !run_.empty();
+        allRuns_.Visibility(changes ? Visibility::Visible : Visibility::Collapsed);
+        showChanges_.Visibility(page_ == 5 && !changes ? Visibility::Visible : Visibility::Collapsed);
+        previousChanges_.Visibility(changes ? Visibility::Visible : Visibility::Collapsed);
+        nextChanges_.Visibility(changes ? Visibility::Visible : Visibility::Collapsed);
+        changeCount_.Visibility(changes ? Visibility::Visible : Visibility::Collapsed);
+        previousChanges_.IsEnabled(runOffset_ > 0);
+        nextChanges_.IsEnabled(runTotal_ > runOffset_ + 200);
+        if (changes) changeCount_.Text(std::to_wstring(runTotal_) + L" 项");
+    }
+    void setupRecordFilters() {
+        updatingFilters_ = true;
+        changeKind_.Items().Clear();
+        const std::vector<const wchar_t*> filters = page_ == 5 ? std::vector<const wchar_t*>{L"全部", L"新增", L"修改"} :
+            std::vector<const wchar_t*>{L"全部", L"新增", L"修改", L"移动", L"删除", L"失败"};
+        for (const auto* option : filters) changeKind_.Items().Append(box_value(hstring(option)));
+        changeKind_.SelectedIndex(0);
+        search_.Text(L"");
+        if (page_ == 5) {
+            search_.Visibility(run_.empty() ? Visibility::Collapsed : Visibility::Visible);
+            changeKind_.Visibility(search_.Visibility());
+            recordTitle_.Text(run_.empty() ? L"备份轮次" : L"本轮文件变更");
+        }
+        updatingFilters_ = false;
+        updateRunControls();
+    }
+    void filterRecords() {
+        if (updatingFilters_) return;
+        if (page_ == 5 && !run_.empty()) { runOffset_ = 0; loadRows(); }
+        else renderRows();
+    }
     void loadRows() {
         if (!worker_) return;
         const auto page = page_;
         const auto job = view_.job.id;
-        worker_->submit([this, page, job](auto& engine) {
-            auto rows = page == 3 ? engine.restorePoints() : page == 2 ? engine.history() : engine.activities();
-            dispatcher_.TryEnqueue([this, page, job, rows = std::move(rows)] {
-                if (page_ != page || view_.job.id != job) return;
+        const auto run = run_;
+        const auto serial = ++recordsRequest_;
+        const auto search = to_string(search_.Text());
+        const auto filter = changeKind_.SelectedIndex();
+        worker_->submit([this, page, job, run, serial, search, filter, offset = runOffset_](auto& engine) {
+            if (engine.presentation().job.id != job) return;
+            int64_t total = 0;
+            bg::Json rows;
+            if (page == 5 && !run.empty()) {
+                auto result = engine.backupChanges(run, filter == 1 ? "added" : filter == 2 ? "updated" : "", search, offset);
+                total = bg::integer(result.at("total"));
+                rows = std::move(result.at("rows"));
+            } else if (page == 5) rows = engine.backupRuns();
+            else rows = page == 3 ? engine.restorePoints() : page == 2 ? engine.history() : engine.activities();
+            dispatcher_.TryEnqueue([this, page, job, serial, total, rows = std::move(rows)] {
+                if (page_ != page || view_.job.id != job || serial != recordsRequest_) return;
+                runTotal_ = total;
                 rows_ = rows;
+                updateRunControls();
                 renderRows();
             });
         });
@@ -915,6 +1142,17 @@ private:
         std::vector<IInspectable> items;
         auto query = bg::folded(to_string(search_.Text()));
         for (const auto& row : rows_) {
+            if (page_ == 5 && run_.empty()) {
+                if (!row.contains("started")) continue;
+                const auto outcome = row.at("outcome").get<std::string>();
+                const auto state = outcome == "completed" ? L"已完成" : outcome == "interrupted" ? L"已中断" :
+                    outcome == "needsAttention" ? L"需要处理" : L"已提交变更，完成状态未记录";
+                const auto counts = L"新增 " + std::to_wstring(row.value("added", int64_t{})) +
+                    L" · 修改 " + std::to_wstring(row.value("updated", int64_t{}));
+                visibleIDs_.push_back(row.at("id").get<std::string>());
+                items.push_back(box_value(hstring(timestamp(row.at("started")) + L"   " + state + L"   " + counts)));
+                continue;
+            }
             if (page_ == 3) {
                 visibleIDs_.push_back(row.at("id").get<std::string>());
                 items.push_back(box_value(hstring(timestamp(row.at("date")) + L"   " + std::to_wstring(row.value("files", int64_t{})) + L" 个文件")));
@@ -929,7 +1167,7 @@ private:
             auto category = kind(rawKind);
             auto text = timestamp(row.at("date")) + L"   " + std::wstring(category) + L"   " + wide(path);
             if (page_ == 2) text += L"   " + quantity(row.value("size", int64_t{}));
-            if (row.contains("detail")) text += L"\n" + wide(row.at("detail").get<std::string>());
+            if (bg::exists(row, "detail")) text += L"\n" + wide(row.at("detail").get<std::string>());
             visibleIDs_.push_back(row.value("id", ""));
             items.push_back(box_value(hstring(text)));
         }
@@ -937,21 +1175,23 @@ private:
     }
     fire_and_forget setup(bool existing) {
         if (dialogOpen_) co_return;
+        if (existing) {
+            try { inspectDisk(selectFolder(hwnd_, L"选择硬盘根目录、BackupGenius 主目录或旧备份文件夹")); }
+            catch (const hresult_error& e) { error(e.message()); }
+            co_return;
+        }
         dialogOpen_ = true;
         try {
-            if (existing) {
-                auto target = selectFolder(hwnd_, L"打开 BackupGenius 主目录或旧备份文件夹");
-                if (!target.empty()) worker_->submit([target](auto& engine) { engine.openExisting(target); });
-                dialogOpen_ = false;
-                co_return;
-            }
+            std::string replacing;
             bg::fs::path disk;
+            if (view_.progress.needsTargetSelection && !view_.job.restoreOnly)
+                replacing = view_.job.id;
             std::vector<bg::fs::path> sources;
             const wchar_t* steps[] = {L"选择备份硬盘", L"确认备份主目录", L"选择要备份的文件夹"};
             for (int step = 0; step < 3;) {
                 ContentDialog dialog;
                 dialog.XamlRoot(root_.XamlRoot());
-                dialog.Title(box_value(hstring(steps[step])));
+                dialog.Title(box_value(hstring(step == 0 && !replacing.empty() ? L"重新设置备份硬盘" : steps[step])));
                 dialog.PrimaryButtonText(L"继续");
                 if (step > 0) dialog.SecondaryButtonText(L"上一步");
                 dialog.CloseButtonText(L"取消");
@@ -959,6 +1199,7 @@ private:
                 StackPanel form;
                 form.Spacing(10);
                 if (step == 0) {
+                    if (!replacing.empty()) form.Children().Append(label(L"请选择原先登记的硬盘根目录。确认后会建立新任务，仍在盘上的旧副本会保留。"));
                     auto selected = label(disk.empty() ? L"选择已连接的硬盘根目录。" : disk.wstring());
                     dialog.IsPrimaryButtonEnabled(!disk.empty());
                     form.Children().Append(selected);
@@ -1004,9 +1245,9 @@ private:
                 if (result == ContentDialogResult::None) { dialogOpen_ = false; co_return; }
                 step += result == ContentDialogResult::Primary ? 1 : -1;
             }
-            worker_->submit([this, disk, sources](auto& engine) {
+            worker_->submit([this, disk, sources, replacing](auto& engine) {
                 try {
-                    auto preview = engine.previewSetup(disk, sources);
+                    auto preview = engine.previewSetup(disk, sources, replacing);
                     dispatcher_.TryEnqueue([this, preview = std::move(preview)] { reviewSetup(preview); });
                 } catch (const std::exception& e) {
                     dispatcher_.TryEnqueue([this, message = std::string(e.what())] {
@@ -1046,8 +1287,8 @@ private:
                 }
                 auto location = label(wide("BackupGenius/" + row.folder()));
                 if (editors.contains(row.id)) {
-                    editors.at(row.id).TextChanged([location, name = row.name](TextBox const& field, auto&&) {
-                        location.Text(wide("BackupGenius/" + bg::join(to_string(field.Text()), name)));
+                    editors.at(row.id).TextChanged([location, name = row.name](IInspectable const& sender, auto&&) {
+                        location.Text(wide("BackupGenius/" + bg::join(to_string(sender.as<TextBox>().Text()), name)));
                     });
                 }
                 form.Children().Append(location);
@@ -1221,13 +1462,15 @@ private:
     ScrollViewer overview_{nullptr};
     TextBlock disk_{nullptr}, free_{nullptr}, status_{nullptr}, detail_{nullptr}, route_{nullptr}, metrics_{nullptr}, recordTitle_{nullptr};
     TextBlock folderStates_{nullptr}, timing_{nullptr};
-    StackPanel backupPrompts_{nullptr};
+    StackPanel backupPrompts_{nullptr}, detectedBackups_{nullptr};
     ProgressBar capacity_{nullptr}, statusProgress_{nullptr};
-    AppBarButton sync_{nullptr}, pause_{nullptr}, eject_{nullptr}, setup_{nullptr}, open_{nullptr}, verify_{nullptr}, takeover_{nullptr};
-    Button configureButton_{nullptr}, existingButton_{nullptr}, takeoverButton_{nullptr}, explorer_{nullptr};
+    AppBarButton sync_{nullptr}, pause_{nullptr}, eject_{nullptr}, setup_{nullptr}, open_{nullptr}, verify_{nullptr}, takeover_{nullptr}, organize_{nullptr};
+    Button configureButton_{nullptr}, existingButton_{nullptr}, takeoverButton_{nullptr}, explorer_{nullptr}, relinkButton_{nullptr};
     Button restoreCurrent_{nullptr}, restoreSelected_{nullptr};
     ToggleSwitch automatic_{nullptr}, automaticEject_{nullptr}, enabled_{nullptr}, askOnConnect_{nullptr};
-    ComboBox disks_{nullptr}, folders_{nullptr}, diskType_{nullptr}, sourceDiskType_{nullptr}, changeKind_{nullptr};
+    ComboBox disks_{nullptr}, folders_{nullptr}, diskType_{nullptr}, sourceDiskType_{nullptr}, changeKind_{nullptr}, existingFiles_{nullptr};
+    Button allRuns_{nullptr}, showChanges_{nullptr}, previousChanges_{nullptr}, nextChanges_{nullptr};
+    TextBlock changeCount_{nullptr};
     InfoBar alert_{nullptr};
     ListView list_{nullptr};
     TextBox search_{nullptr};
@@ -1241,17 +1484,41 @@ private:
     TextBlock diagnosticText_{nullptr};
     Button healthCheck_{nullptr}, speedCheck_{nullptr};
     int page_{};
+    std::string run_;
+    std::set<std::string> offeredRestart_;
+    int64_t runOffset_{}, runTotal_{};
+    uint64_t recordsRequest_{};
+    bool updatingFilters_{};
     bool trayReady_{}, rendering_{}, dialogOpen_{}, quitting_{}, exiting_{}, diagnosing_{};
 };
 
-struct Program : ApplicationT<Program> {
+struct Program : ApplicationT<Program, Markup::IXamlMetadataProvider> {
     explicit Program(bool startup) : startup_(startup) {}
+    Markup::IXamlType GetXamlType(Windows::UI::Xaml::Interop::TypeName const& type) {
+        return metadata().GetXamlType(type);
+    }
+    Markup::IXamlType GetXamlType(hstring const& name) { return metadata().GetXamlType(name); }
+    com_array<Markup::XmlnsDefinition> GetXmlnsDefinitions() { return metadata().GetXmlnsDefinitions(); }
     void OnLaunched(LaunchActivatedEventArgs const&) {
-        Resources().MergedDictionaries().Append(XamlControlsResources());
-        window_ = std::make_unique<BackupWindow>(startup_);
+        try {
+            Resources().MergedDictionaries().Append(XamlControlsResources());
+            window_ = std::make_unique<BackupWindow>(startup_);
+        } catch (const hresult_error& error) {
+            MessageBoxW(nullptr, error.message().c_str(), windowName, MB_OK | MB_ICONERROR);
+            Exit();
+        } catch (const std::exception& error) {
+            MessageBoxW(nullptr, wide(error.what()).c_str(), windowName, MB_OK | MB_ICONERROR);
+            Exit();
+        }
     }
     bool startup_{};
     std::unique_ptr<BackupWindow> window_;
+private:
+    Markup::IXamlMetadataProvider metadata() {
+        if (!metadata_) metadata_ = XamlTypeInfo::XamlControlsXamlMetaDataProvider();
+        return metadata_;
+    }
+    Markup::IXamlMetadataProvider metadata_{nullptr};
 };
 }
 

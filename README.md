@@ -55,6 +55,8 @@ Scripts/test-volumes.sh
 
 Windows 使用 Visual Studio 2026（或 Visual Studio 2022 17.14）、C++ 桌面工作负载与 Windows 11 SDK。Windows App SDK 固定为 2.6.5。解压 ZIP 后运行 BackupGenius.exe，依赖保留在同一目录。首版支持 Windows 11 25H2 及之后的版本。
 
+在 Windows 中，点击「查看备份盘」，选择外置盘根目录、`BackupGenius` 主目录或旧版单任务文件夹。查看会读取 Mac 写入的 exFAT 描述文件和已提交日志，并列出目录映射、文件数、历史版本、时间点和待恢复事务。点击「打开已有备份」后可恢复内容，也可先预览接管，再确认 Windows 端的源文件夹和冲突处理方式。盘上的记录不包含另一台电脑的本地授权和完整运行结果，来自 Mac 的已提交轮次会显示为「已提交变更，完成状态未记录」。APFS 盘和 APFS 克隆历史仍需在 Mac 上读取。
+
 ~~~powershell
 ./Windows/build.ps1 -Architecture x64
 ./Windows/build.ps1 -Architecture ARM64

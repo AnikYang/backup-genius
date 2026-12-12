@@ -6,10 +6,13 @@
 #include <atomic>
 #include <chrono>
 #include <mutex>
+#include <stdexcept>
 
 namespace bg {
 enum class SyncState { unconfigured, disconnected, ready, checking, syncing, recovering, verifying,
-                       upToDate, paused, needsAttention, takeoverRequired };
+                       savingPoint, upToDate, paused, needsAttention, takeoverRequired, ejected };
+enum class ExistingFiles { preserve, reuseIdentical, updateFromSource };
+struct MissingBackup : std::runtime_error { using std::runtime_error::runtime_error; };
 struct SyncProgress {
     SyncState state{SyncState::unconfigured};
     int64_t examined{}, planned{}, processed{}, skipped{}, tracked{}, unmanaged{}, issues{};
@@ -20,6 +23,7 @@ struct SyncProgress {
     std::string message, currentPath;
     int64_t pendingSourcePaths{};
     bool sourceNeedsScan{}, sourceObserving{};
+    bool needsTargetSelection{};
 };
 struct BackupJob {
     std::string id, volume, format, relative, sourceId;
@@ -29,6 +33,7 @@ struct BackupJob {
     std::string set;
     bool ejectAfterBackup{};
     std::string volumeName;
+    ExistingFiles existingFiles{ExistingFiles::preserve};
 };
 struct FolderStatus {
     BackupJob job;
@@ -59,6 +64,7 @@ struct Presentation {
     std::string runningJob;
     std::optional<StorageDeviceInfo> sourceDevice;
     std::optional<StorageMedium> mediumOverride, sourceMediumOverride;
+    std::optional<double> followingSeconds;
 };
 Json jobJSON(const BackupJob&);
 BackupJob loadJob(const Json&);
@@ -88,6 +94,9 @@ public:
     void disconnect();
     void configure(const fs::path& source, const fs::path& target, bool automatic);
     void openExisting(const fs::path& target);
+    void probeRegistration(const Volume&);
+    void relink(const fs::path& target);
+    void retire();
     void setAutomatic(bool value);
     std::optional<bool> poll(bool automatic = true);
     SyncProgress sync(bool verify = false);
@@ -101,6 +110,11 @@ public:
     Json activities();
     Json history();
     Json restorePoints();
+    Json backupRuns();
+    Json backupChanges(std::string_view run, std::string_view kind, std::string_view query, int64_t offset);
+    std::optional<double> typicalDuration();
+    void setExistingFiles(ExistingFiles);
+    void organize();
     void observeSource();
     const Presentation& presentation() const { return view_; }
     void recordChanges(const Changes&, bool target = false);

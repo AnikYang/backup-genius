@@ -65,6 +65,13 @@ fs::path longPath(const fs::path& p) {
     if (text.starts_with(L"\\\\")) return fs::path(L"\\\\?\\UNC\\" + text.substr(2));
     return fs::path(L"\\\\?\\" + text);
 }
+fs::path normalPath(const fs::path& p) {
+    const auto text = p.wstring();
+    if (text.starts_with(L"\\\\?\\UNC\\")) return fs::path(L"\\\\" + text.substr(8));
+    if (text.starts_with(L"\\\\?\\") && text.size() >= 7 && text[5] == L':' && text[6] == L'\\')
+        return fs::path(text.substr(4));
+    return p;
+}
 Stamp handleStamp(HANDLE h) {
     BY_HANDLE_FILE_INFORMATION legacy{};
     if (!GetFileInformationByHandle(h, &legacy)) fail("GetFileInformationByHandle");
@@ -102,6 +109,9 @@ std::optional<Stamp> probe(const fs::path& p) {
         auto s = handleStamp(h);
         CloseHandle(h);
         return s;
+    } catch (const std::system_error& error) {
+        CloseHandle(h);
+        throw std::system_error(error.code(), std::string(error.what()) + " [" + utf8(p) + "]");
     } catch (...) { CloseHandle(h); throw; }
 }
 
@@ -116,7 +126,11 @@ class PinDirectories {
             OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
         if (h == INVALID_HANDLE_VALUE) fail("打开文件夹保护句柄");
         std::unique_ptr<void, Close> file(h);
-        auto stamp = handleStamp(h);
+        Stamp stamp;
+        try { stamp = handleStamp(h); }
+        catch (const std::system_error& error) {
+            throw std::system_error(error.code(), std::string(error.what()) + " [" + utf8(p) + "]");
+        }
         require(stamp.kind == Kind::directory && (!root || stamp.identity == root->identity), "文件夹已替换或指向链接");
         pins_.push_back(std::move(file));
     }
@@ -136,6 +150,7 @@ public:
 };
 #else
 fs::path longPath(const fs::path& p) { return p; }
+fs::path normalPath(const fs::path& p) { return p; }
 Stamp makeStamp(const struct stat& st) {
     auto time = [](timespec value) { return Time{value.tv_sec, static_cast<int32_t>(value.tv_nsec)}; };
     Kind kind = Kind::unsupported;
@@ -467,12 +482,14 @@ void File::times(Time modified, Time created) {
 #endif
 }
 
-Tree::Tree(fs::path root) : root_(fs::absolute(root).lexically_normal()) {
+Tree::Tree(fs::path root) : root_(fs::absolute(normalPath(root)).lexically_normal()) {
     auto found = probe(longPath(root_));
     require(found && found->kind == Kind::directory, "需要可访问的普通文件夹");
     identity_ = *found;
     // Reject an alias anywhere above the selected root.
-    for (auto p = root_.parent_path(); !p.empty() && p != root_.root_path(); p = p.parent_path()) {
+    // On Windows a volume root's parent can be the drive name ("C:"), which
+    // CreateFile interprets as a raw volume handle instead of a directory.
+    for (auto p = root_.parent_path(); p.has_relative_path(); p = p.parent_path()) {
         auto item = probe(longPath(p));
         require(item && item->kind == Kind::directory, "文件夹位于链接或重解析点内");
     }
@@ -524,11 +541,12 @@ std::vector<std::string> Tree::children(std::string_view relative) const {
     return results;
 }
 void Tree::walk(std::string_view relative, const std::function<void(const std::string&, const Stamp&)>& visit,
-                bool skipControl) const {
+                bool skipControl, const std::function<bool(const std::string&)>& skip) const {
     auto scan = [&](auto&& recurse, const std::string& prefix) -> void {
         for (const auto& child : children(prefix)) {
             if (skipControl && prefix.empty() && backupControl(child)) continue;
             auto rel = join(prefix, child);
+            if (skip && skip(rel)) continue;
             if (!representable(rel)) { visit(rel, Stamp{Kind::unsupported}); continue; }
             auto s = entry(rel);
             if (!s) continue;
@@ -537,6 +555,7 @@ void Tree::walk(std::string_view relative, const std::function<void(const std::s
         }
     };
     if (relative.empty()) return scan(scan, "");
+    if (skip && skip(std::string(relative))) return;
     auto s = entry(relative);
     if (!s) return;
     visit(std::string(relative), *s);

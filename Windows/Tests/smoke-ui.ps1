@@ -17,7 +17,7 @@ try {
         if ($process.MainWindowHandle -ne [IntPtr]::Zero) {
             $root = [System.Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
             $condition = [System.Windows.Automation.PropertyCondition]::new(
-                [System.Windows.Automation.AutomationElement]::NameProperty, '尚未设置备份')
+                [System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'BackupStatus')
             $content = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)
         }
     } until ($content -or (Get-Date) -ge $limit)

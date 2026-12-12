@@ -12,7 +12,7 @@
       <ConformanceMode>true</ConformanceMode>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
-      <AdditionalIncludeDirectories>$(BGJsonInclude);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(BGJsonInclude);$(MSBuildThisFileDirectory)out\deps\sqlite-amalgamation-3510200;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <AdditionalOptions>/utf-8 /bigobj %(AdditionalOptions)</AdditionalOptions>
       <PreprocessorDefinitions>UNICODE;_UNICODE;NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
@@ -30,6 +30,7 @@
     <ClCompile Include="$(MSBuildThisFileDirectory)Core\Watch.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)Core\Engine.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)Core\BackupSet.cpp" />
+    <ClCompile Include="$(MSBuildThisFileDirectory)Core\BackupInspection.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)Core\Coordinator.cpp" />
   </ItemGroup>
 </Project>

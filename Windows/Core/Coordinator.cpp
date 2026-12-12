@@ -6,6 +6,8 @@
 namespace bg {
 namespace {
 using Clock = std::chrono::steady_clock;
+const auto setPending = join(storageFolder, "set/pending.json");
+const MissingBackup missingSet("已认出这块硬盘，但找不到 BackupGenius 主目录的配置文件。可重新运行新手引导。");
 void require(bool result, const char* message) { if (!result) throw std::runtime_error(message); }
 bool overlaps(const fs::path& lhs, const fs::path& rhs) {
     const auto a = folded(utf8(lhs)), b = folded(utf8(rhs));
@@ -17,7 +19,7 @@ BackupJob memberJob(const BackupSet& set, const FolderMapping& mapping, const Vo
     auto relative = relativeToRoot(mapping.folder);
     return {mapping.job, volume.id, volume.format, relative, row ? row->sourceId : "",
         row ? row->source : fs::path{}, representable(relative) ? volume.mount / path(relative) : volume.mount,
-        automatic, !row, set.id, eject, volume.label};
+        automatic, !row, set.id, eject, volume.label, ExistingFiles::updateFromSource};
 }
 void accumulate(SyncProgress& summary, const SyncProgress& value) {
     summary.examined += value.examined;
@@ -124,7 +126,7 @@ Presentation BackupCoordinator::presentation() const {
         size_t count = 0;
         for (auto job : all()) {
             const auto& entry = job->presentation().job;
-            if (entry.volume == disk && writable(entry)) ++count;
+            if (entry.volume == disk && writable(entry) && !job->presentation().progress.needsTargetSelection) ++count;
         }
         if (count) view.backupPrompts.push_back({connection.prompt, disk, connection.name, count});
     }
@@ -178,8 +180,16 @@ Presentation BackupCoordinator::presentation() const {
                view.progress.state != SyncState::paused && diskProgress_.contains(view.job.volume)) {
         view.progress = diskProgress_.at(view.job.volume);
     }
+    if (ejected_.contains(view.job.volume)) {
+        if (diskProgress_.contains(view.job.volume)) view.progress = diskProgress_.at(view.job.volume);
+        view.progress.state = SyncState::ejected;
+        view.volume.reset();
+    }
     view.busy = busy_;
-    if (view.runningDisk == view.job.volume) view.runningFolder = running_;
+    if (view.runningDisk == view.job.volume) {
+        view.runningFolder = running_;
+        view.followingSeconds = followingSeconds_;
+    }
     return view;
 }
 void BackupCoordinator::publish(bool force) {
@@ -188,7 +198,8 @@ void BackupCoordinator::publish(bool force) {
     if (notify_ && (force || time - lastPublished_ >= std::chrono::milliseconds(200))) {
         auto view = presentation();
         if (!view.runningJob.empty() && view.runningJob == publishedView_.runningJob &&
-            view.progress.state == SyncState::syncing && publishedView_.progress.state == SyncState::syncing) {
+            (view.progress.state == SyncState::syncing || view.progress.state == SyncState::savingPoint) &&
+            (publishedView_.progress.state == SyncState::syncing || publishedView_.progress.state == SyncState::savingPoint)) {
             view.progress.writeBytesPerSecond = publishedView_.progress.writeBytesPerSecond;
             view.progress.estimatedSecondsRemaining = publishedView_.progress.estimatedSecondsRemaining;
         }
@@ -200,7 +211,8 @@ void BackupCoordinator::publish(bool force) {
 void BackupCoordinator::publishTransfer(std::string_view job, const SyncProgress& progress) {
     std::lock_guard lock(publishedMutex_);
     const auto time = Clock::now();
-    if (!notify_ || publishedView_.runningJob != job || progress.state != SyncState::syncing ||
+    if (!notify_ || publishedView_.runningJob != job ||
+        (progress.state != SyncState::syncing && progress.state != SyncState::savingPoint) ||
         time - lastPublished_ < std::chrono::milliseconds(200)) return;
     lastPublished_ = time;
     publishedView_.progress = progress;
@@ -249,18 +261,40 @@ void BackupCoordinator::loadEngines(std::string_view set, const Binding& binding
         member.start(false);
     }
 }
-void BackupCoordinator::finalize(const BackupSet& set, const Binding& binding, const std::vector<BackupJob>& jobs) {
+void BackupCoordinator::finalize(const BackupSet& set, const Binding& binding, const std::vector<BackupJob>& jobs,
+                                const Json& replacing) {
     for (const auto& job : jobs) {
         const auto location = root_ / "collections" / path(set.id) / path(job.id);
         fs::create_directories(location);
         Index state(location / "settings.sqlite");
         if (state.get("settings", "job").is_null()) state.put("settings", "job", jobJSON(job));
     }
+    std::string oldSet;
+    if (!replacing.is_null()) {
+        require(replacing.at("volume") == binding.volume, "新任务与原硬盘不匹配");
+        oldSet = replacing.at("set").get<std::string>();
+        require(oldSet != set.id, "新配置必须使用独立的任务");
+        if (oldSet.empty() && legacy_->presentation().job.id == identifier(replacing.at("job"))) legacy_->retire();
+    }
     settings_->transaction([&] {
         settings_->put("sets", set.id, binding.document());
         settings_->put("setLayout", set.id, setDocument(set));
+        if (!oldSet.empty() && bindings_.contains(oldSet)) {
+            const auto& prior = bindings_.at(oldSet);
+            require(prior.volume == binding.volume &&
+                    std::find(prior.jobs.begin(), prior.jobs.end(), identifier(replacing.at("job"))) != prior.jobs.end(), "原任务已改变");
+            settings_->put("retiredSets", oldSet, prior.document());
+            settings_->remove("sets", oldSet);
+            settings_->remove("setPending", oldSet);
+        }
         settings_->remove("setPending", set.id);
     });
+    if (!oldSet.empty() && bindings_.contains(oldSet)) {
+        for (const auto& job : bindings_.at(oldSet).jobs) engines_.erase(job);
+        bindings_.erase(oldSet);
+        sets_.erase(oldSet);
+        stores_.erase(oldSet);
+    }
     bindings_[set.id] = binding;
     sets_[set.id] = set;
     loadEngines(set.id, binding);
@@ -305,8 +339,10 @@ void BackupCoordinator::refreshConnections() {
         const auto volume = connectedVolume(job.volume, job.target);
         if (volume) {
             if (!job.restoreOnly) considerConnection(*volume);
-            if (!ejected_.contains(job.volume) && (job.restoreOnly || connections_.at(job.volume).allowed))
-                legacy_->refreshConnection();
+            if (!ejected_.contains(job.volume)) {
+                if (job.restoreOnly || connections_.at(job.volume).allowed) legacy_->refreshConnection();
+                else legacy_->probeRegistration(*volume);
+            }
         } else {
             connections_.erase(job.volume);
             confirmedDisks_.erase(job.volume);
@@ -317,10 +353,13 @@ void BackupCoordinator::refreshConnections() {
     reconnect();
 }
 void BackupCoordinator::reconnect() {
-    for (auto it = bindings_.begin(); it != bindings_.end();) {
-        const auto id = it->first;
-        const auto binding = it->second;
-        ++it;
+    std::vector<std::string> ids;
+    for (const auto& [id, _] : bindings_) ids.push_back(id);
+    // Resume a new descriptor before trying its retired configuration against the same volume.
+    std::stable_partition(ids.begin(), ids.end(), [&](const auto& id) { return !settings_->get("setPending", id).is_null(); });
+    for (const auto& id : ids) {
+        if (!bindings_.contains(id)) continue;
+        const auto binding = bindings_.at(id);
         auto volume = connectedVolume(binding.volume, binding.mount);
         if (!volume) {
             stores_.erase(id);
@@ -336,7 +375,19 @@ void BackupCoordinator::reconnect() {
             return member && writable(member->presentation().job);
         })) {
             considerConnection(*volume);
-            if (!connections_.at(binding.volume).allowed) continue;
+            if (!connections_.at(binding.volume).allowed && settings_->get("setPending", id).is_null()) {
+                try {
+                    const Tree disk(volume->mount);
+                    const bool absent = !BackupSetStore::read(disk, volume->format) && !disk.entry(setPending);
+                    for (const auto& job : binding.jobs) if (auto member = engine(job)) {
+                        if (absent) member->report(missingSet);
+                        else if (member->presentation().progress.needsTargetSelection) member->disconnect();
+                    }
+                } catch (const std::exception& e) {
+                    for (const auto& job : binding.jobs) if (auto member = engine(job)) member->report(e);
+                }
+                continue;
+            }
         }
         try {
             require(allowInternal_ || volume->external, "请选择外置备份硬盘");
@@ -352,7 +403,8 @@ void BackupCoordinator::reconnect() {
                 bindings_.erase(id);
                 continue;
             }
-            require(set && set->id == id, "找不到此硬盘上的备份集合");
+            if (!set) throw missingSet;
+            require(set->id == id, "此盘的配置属于另一份备份，请打开已有备份");
             if (!pending.is_null()) {
                 if (set->revision >= integer(pending.at("revision"))) {
                     const auto saved = Binding::load(pending.at("binding"));
@@ -361,7 +413,7 @@ void BackupCoordinator::reconnect() {
                     }), "磁盘上的映射与待保存的任务不符");
                     std::vector<BackupJob> jobs;
                     for (const auto& row : pending.at("jobs")) jobs.push_back(loadJob(row));
-                    finalize(*set, saved, jobs);
+                    finalize(*set, saved, jobs, pending.value("replacing", Json{}));
                 } else settings_->remove("setPending", id);
             }
             attach(*set, *store);
@@ -398,7 +450,17 @@ void BackupCoordinator::volumesDidChange(const std::vector<fs::path>& mounts, bo
     publish();
     poll();
 }
-SetupPreview BackupCoordinator::previewSetup(const fs::path& disk, const std::vector<fs::path>& sources) {
+void BackupCoordinator::validateReplacement(const Tree& disk, const Volume& volume, const Json& replacing) {
+    const auto member = engine(identifier(replacing.at("job")));
+    require(member && !member->presentation().job.restoreOnly &&
+            member->presentation().job.volume == volume.id && replacing.at("volume") == volume.id &&
+            replacing.at("set") == member->presentation().job.set, "请选择原先登记的备份硬盘");
+    require(!BackupSetStore::read(disk, volume.format) && !disk.entry(setPending), "已有备份记录，请先打开或恢复原备份");
+    const auto& job = member->presentation().job;
+    if (job.set.empty()) require(!Repository::hasRegistration(disk, job.relative), "原备份配置已重新出现，请验证原位置");
+}
+SetupPreview BackupCoordinator::previewSetup(const fs::path& disk, const std::vector<fs::path>& sources,
+                                            std::string_view replacing) {
     start();
     const Tree root(disk);
     auto volume = inspect(root.root());
@@ -406,6 +468,13 @@ SetupPreview BackupCoordinator::previewSetup(const fs::path& disk, const std::ve
     require(volume.format == "ntfs" || volume.format == "exfat", "请选择 NTFS 或 exFAT 硬盘");
     require(!sources.empty(), "请选择至少一个源文件夹");
     const auto existing = BackupSetStore::read(root, volume.format);
+    Json replacement;
+    if (!replacing.empty()) {
+        const auto job = engine(replacing);
+        require(job && job->presentation().progress.needsTargetSelection, "原备份任务已改变");
+        replacement = {{"job", replacing}, {"set", job->presentation().job.set}, {"volume", volume.id}};
+        validateReplacement(root, volume, replacement);
+    }
     SetupPreview result{uuid(), volume, {}};
     std::vector<fs::path> selected;
     if (existing) for (const auto& map : existing->mappings) {
@@ -440,6 +509,21 @@ SetupPreview BackupCoordinator::previewSetup(const fs::path& disk, const std::ve
             row.group = base + " " + std::to_string(suffix);
         used.insert(folded(row.folder()));
     }
+    if (!replacement.is_null()) {
+        std::set<std::string> sourceNames;
+        for (const auto& row : result.rows) sourceNames.insert(folded(row.name));
+        for (auto& row : result.rows) if (root.entry(relativeToRoot(row.folder()))) {
+            for (size_t suffix = 1; ; ++suffix) {
+                const auto group = suffix == 1 ? std::string("新备份") : "新备份 " + std::to_string(suffix);
+                const auto key = folded(join(group, row.name));
+                if (sourceNames.contains(folded(group)) || root.entry(relativeToRoot(group)) || used.contains(key)) continue;
+                row.group = group;
+                used.insert(key);
+                break;
+            }
+        }
+    }
+    previewReplacement_ = replacement;
     previewSet_ = existing;
     preview_ = result;
     return result;
@@ -456,9 +540,12 @@ void BackupCoordinator::confirmSetup(std::string_view id, const std::map<std::st
     require(volume.id == preview_->volume.id, "备份硬盘已更换");
     auto set = previewSet_.value_or(BackupSet{uuid(), volume.format, 0, {}});
     const auto old = set;
+    const auto replacement = previewReplacement_;
+    if (!replacement.is_null()) validateReplacement(Tree(volume.mount), volume, replacement);
     auto temporary = stores_.contains(set.id) ? nullptr : std::make_unique<BackupSetStore>(volume, fault_);
     auto& store = temporary ? *temporary : *stores_.at(set.id);
-    require(store.recover() == previewSet_, "备份映射已改变，请重新预览");
+    if (replacement.is_null()) require(store.recover() == previewSet_, "备份映射已改变，请重新预览");
+    else validateReplacement(store.disk, volume, replacement);
     require(set.revision < INT64_MAX, "备份集合的代次已满");
     ++set.revision;
     set.mappings.clear();
@@ -483,42 +570,60 @@ void BackupCoordinator::confirmSetup(std::string_view id, const std::map<std::st
             const Tree source(row.source);
             require(source.identity().identity == row.sourceId, "源文件夹已移动，请重新选择");
             require(representable(row.folder()), "备份文件夹名称无效");
+            if (!replacement.is_null())
+                require(!store.disk.entry(relativeToRoot(row.folder())), "新位置已被占用，请重新预览");
             FolderMapping map{row.id, uuid(), row.folder(), true};
             set.mappings.push_back(map);
             additions.push_back({{"version", 2}, {"job", map.job}, {"format", volume.format},
                 {"initialWriter", host_}, {"legacyGeneration", 0}});
             jobs.push_back(memberJob(set, map, volume, &row, automatic, ejectAfter));
+            if (!replacement.is_null()) jobs.back().existingFiles = ExistingFiles::preserve;
             binding.jobs.push_back(map.job);
         }
     }
     auto configs = Json::array();
     for (const auto& job : jobs) configs.push_back(jobJSON(job));
-    settings_->put("setPending", set.id, {{"binding", binding.document()}, {"jobs", configs}, {"revision", set.revision}});
+    settings_->put("setPending", set.id, {{"binding", binding.document()}, {"jobs", configs}, {"revision", set.revision},
+                                         {"replacing", replacement}});
     bindings_[set.id] = bindings_.contains(set.id) ? bindings_.at(set.id) : binding;
     if (temporary) stores_[set.id] = std::move(temporary);
     for (const auto& move : moves) if (auto job = engine(move.job)) job->bindMember({});
     store.apply({old.revision, set, additions, moves});
-    finalize(set, binding, jobs);
+    finalize(set, binding, jobs, replacement);
     attach(set, store);
     connections_[volume.id] = {volume.mount, volume.label, true, {}};
     if (!jobs.empty()) select(jobs.front().id);
     preview_.reset();
     previewSet_.reset();
+    previewReplacement_ = nullptr;
     paused_ = false;
     for (auto job : all()) job->clearPause();
     sync();
 }
-void BackupCoordinator::openExisting(const fs::path& target) {
+void BackupCoordinator::openExisting(const fs::path& target, std::string_view expectedVolume, std::string_view expectedBackup) {
     start();
     const auto volume = inspect(target);
+    require(expectedVolume.empty() || volume.id == expectedVolume, "硬盘已更换，请重新查看备份盘");
     const Tree disk(volume.mount);
-    if (folded(utf8(target.lexically_normal())) != folded(utf8((volume.mount / path(backupRoot)).lexically_normal()))) {
+    const auto openSingle = [&] {
+        require(expectedBackup.empty() || identifier(Repository::readMarker(Tree(target)).at("job")) == expectedBackup,
+                "备份配置已改变，请重新查看备份盘");
         legacy_->openExisting(target);
         select(legacy_->presentation().job.id);
+    };
+    if (folded(utf8(target.lexically_normal())) != folded(utf8((volume.mount / path(backupRoot)).lexically_normal()))) {
+        openSingle();
         return;
     }
     require(allowInternal_ || volume.external, "请选择外置备份硬盘");
     const auto current = BackupSetStore::read(disk, volume.format);
+    if (!current && !disk.entry(setPending)) {
+        openSingle();
+        return;
+    }
+    require(expectedBackup.empty() || (current && current->id == expectedBackup), "备份配置已改变，请重新查看备份盘");
+    if (current && bindings_.contains(current->id))
+        require(bindings_.at(current->id).volume == volume.id, "此备份标识已绑定到另一块硬盘");
     auto temporary = current && stores_.contains(current->id) ? nullptr : std::make_unique<BackupSetStore>(volume, fault_);
     auto& store = temporary ? *temporary : *stores_.at(current->id);
     const auto set = store.recover();
@@ -535,6 +640,13 @@ void BackupCoordinator::openExisting(const fs::path& target) {
     attach(*set, store);
     if (temporary) stores_[set->id] = std::move(temporary);
     select(set->mappings.front().job);
+}
+void BackupCoordinator::relink(const fs::path& target) {
+    auto& member = selected();
+    member.relink(target);
+    if (const auto& volume = member.presentation().volume)
+        connections_[volume->id] = {volume->mount, volume->label, true, {}};
+    sync();
 }
 void BackupCoordinator::setEnabled(bool enabled) {
     const auto job = selected().presentation().job;
@@ -694,8 +806,19 @@ SyncProgress BackupCoordinator::runDisk(std::string_view diskID, bool verify, co
     if (paused_) { result.state = SyncState::paused; return result; }
     const auto begin = Clock::now();
     busy_ = true;
-    for (auto job : jobs) {
+    std::vector<std::optional<double>> later(jobs.size());
+    std::optional<double> suffix = 0;
+    for (size_t i = jobs.size(); i-- > 0;) {
+        later[i] = suffix;
+        if (suffix && i > 0) {
+            if (const auto duration = jobs[i]->typicalDuration()) *suffix += *duration;
+            else suffix.reset();
+        }
+    }
+    for (size_t i = 0; i < jobs.size(); ++i) {
         if (paused_) break;
+        auto job = jobs[i];
+        followingSeconds_ = later[i];
         active_ = job;
         const auto id = job->presentation().job.id;
         running_ = job->presentation().job.relative;
@@ -714,6 +837,7 @@ SyncProgress BackupCoordinator::runDisk(std::string_view diskID, bool verify, co
         }
     }
     active_ = nullptr;
+    followingSeconds_.reset();
     running_.clear();
     result.state = paused_ ? SyncState::paused : (success ? SyncState::upToDate : SyncState::needsAttention);
     result.elapsedSeconds = std::chrono::duration<double>(Clock::now() - begin).count();

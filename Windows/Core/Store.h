@@ -41,6 +41,8 @@ public:
     Json get(std::string_view bucket, std::string_view key);
     Records all(std::string_view bucket);
     Records below(std::string_view bucket, std::string_view path);
+    Json runChanges(std::string_view run, std::string_view kind, std::string_view query, int64_t offset, int64_t limit);
+    void putRunChange(std::string_view run, int64_t generation, size_t ordinal, const Json& event);
     int64_t count(std::string_view bucket);
     void put(std::string_view bucket, std::string_view key, const Json&);
     void remove(std::string_view bucket, std::string_view key);
@@ -54,6 +56,9 @@ private:
     std::unordered_map<std::string, sqlite3_stmt*> statements_;
 };
 
+Json beginRun(Index&, const Json& tag);
+void finishRun(Index&, const Json& tag, std::string_view outcome, int64_t issues, double seconds);
+
 struct Patch {
     fs::path spool;
     std::vector<int64_t> blocks;
@@ -62,6 +67,7 @@ struct Patch {
 };
 enum class Interruption { prepared, firstBlock, applied, committed, pruning, pointPrepared, pointCommitted, pointPruning };
 using Fault = std::function<void(Interruption)>;
+enum class RepositoryAccess { write, inspect };
 
 class Repository {
 public:
@@ -69,7 +75,9 @@ public:
     static Tree member(const Tree& disk, std::string_view folder, std::string_view job);
     static void initializeMember(const Tree& disk, std::string_view folder, const Json& marker);
     static Json readMarker(const Tree&);
-    Repository(Tree target, Index&, std::string writer, Fault = {});
+    static bool hasRegistration(const Tree& disk, std::string_view relative);
+    static void relink(const Tree& target, const Volume&, std::string_view previous, std::string_view job);
+    Repository(Tree target, Index&, std::string writer, Fault = {}, RepositoryAccess = RepositoryAccess::write);
     ~Repository();
     Repository(const Repository&) = delete;
     void open();
@@ -82,6 +90,7 @@ public:
                 const std::function<void(size_t)>& onWrite = {});
     void prune(Time);
     void bind(std::string_view sourceIdentity);
+    void organize(const Volume&);
     Bytes chunk(std::string_view hash, const Json& additional = Json::array());
     void restore(const Json& version, const Tree& destination, std::string_view path, const Json& additional = Json::array());
     void copyCurrent(const Json& record, const Tree& destination, std::string_view path);
@@ -103,7 +112,8 @@ private:
     void rollback(const Json& edit, const Json& additional);
     void clean();
     std::string commitPath(int64_t generation) const;
-    FileLease lease_;
+    std::optional<FileLease> lease_;
+    RepositoryAccess access_;
     Fault fault_;
 };
 

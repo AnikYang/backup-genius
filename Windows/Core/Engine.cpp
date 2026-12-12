@@ -15,6 +15,23 @@ namespace {
 using Clock = std::chrono::steady_clock;
 void require(bool ok, const char* message) { if (!ok) throw std::runtime_error(message); }
 struct Paused : std::runtime_error { Paused() : std::runtime_error("备份已暂停") {} };
+class BackupRound {
+public:
+    explicit BackupRound(Index& index) : tag{{"id", uuid()}, {"started", encodeTime(now())}}, index_(index) {
+        beginRun(index_, tag);
+    }
+    ~BackupRound() {
+        if (!finished_) try { finishRun(index_, tag, "interrupted", 0, 0); } catch (...) {}
+    }
+    void finish(int64_t issues, double seconds) {
+        finishRun(index_, tag, issues ? "needsAttention" : "completed", issues, seconds);
+        finished_ = true;
+    }
+    const Json tag;
+private:
+    Index& index_;
+    bool finished_{};
+};
 struct Work {
     std::string path;
     std::optional<Stamp> source;
@@ -22,11 +39,57 @@ struct Work {
     uint32_t flags{};
     bool checkTarget{};
     std::string from;
+    bool excludedSource{};
 
     double estimatedWork() const {
         const auto size = from.empty() && source && source->kind == Kind::regular ? source->size : 0;
         return blockSize + 2.0 * size;
     }
+};
+
+class SourceExclusions {
+public:
+    explicit SourceExclusions(const Tree& source) : source_(source) {}
+    bool contains(const std::string& path) {
+        if (path.find(".build") == path.npos && path.find("dist/") == path.npos) return false;
+        std::string parent;
+        auto remaining = std::string_view(path);
+        while (!remaining.empty()) {
+            const auto slash = remaining.find('/');
+            const auto part = remaining.substr(0, slash);
+            const auto current = join(parent, part);
+            const auto next = slash == remaining.npos ? std::string_view{} : remaining.substr(slash + 1);
+            if (part == ".build" && cached(current, [&] {
+                const auto stamp = source_.entry(current);
+                return (!stamp || stamp->kind == Kind::directory) && regular(join(parent, "Package.swift"));
+            })) return true;
+            if (part == "dist" && installers_.contains(next.substr(0, next.find('/'))) && cached(current, [&] {
+                if (!regular(join(parent, "Package.swift"))) return false;
+                const auto relative = join(parent, "Resources/Info.plist");
+                const auto entry = source_.entry(relative);
+                if (!entry || entry->kind != Kind::regular || entry->size <= 0 || entry->size > 65536) return false;
+                const auto data = source_.file(relative).read(0, static_cast<size_t>(entry->size));
+                return data.find("CFBundleIdentifier") != data.npos && data.find("<string>com.backupgenius.mac</string>") != data.npos;
+            })) return true;
+            parent = current;
+            remaining = next;
+        }
+        return false;
+    }
+private:
+    bool regular(const std::string& path) const {
+        const auto stamp = source_.entry(path);
+        return stamp && stamp->kind == Kind::regular;
+    }
+    template<typename Probe> bool cached(const std::string& path, Probe probe) {
+        auto [it, inserted] = confirmed_.try_emplace(path, false);
+        if (inserted) try { it->second = probe(); } catch (const std::exception&) {}
+        return it->second;
+    }
+    const Tree& source_;
+    std::unordered_map<std::string, bool> confirmed_;
+    const std::set<std::string_view> installers_{"Backup Genius.app", "Backup-Genius-macOS.zip",
+        "Backup-Genius-Windows-x64.zip", "Backup-Genius-Windows-ARM64.zip"};
 };
 
 // Only a running backup samples progress. Preparation workers report payload I/O.
@@ -47,10 +110,25 @@ public:
             });
         }
     }
-    void begin(double work) { std::lock_guard lock(mutex_); batch_ = work; }
+    void begin(double work) {
+        std::lock_guard lock(mutex_);
+        batch_ = work;
+        batchIO_ = 0;
+    }
+    void omit(double work) {
+        std::lock_guard lock(mutex_);
+        total_ = std::max(completed_, total_ - work);
+    }
+    void finish() {
+        std::lock_guard lock(mutex_);
+        total_ = completed_;
+        batch_ = batchIO_ = 0;
+    }
     void record(size_t read, size_t written) {
         std::lock_guard lock(mutex_);
-        batchIO_ += static_cast<double>(read) + static_cast<double>(written);
+        const auto amount = static_cast<double>(read) + static_cast<double>(written);
+        batchIO_ += amount;
+        observedIO_ += amount;
         written_ += static_cast<double>(written);
     }
     void complete() {
@@ -67,29 +145,41 @@ private:
         const auto time = Clock::now();
         const auto interval = std::chrono::duration<double>(time - sampled_).count();
         const auto work = completed_ + std::min(batchIO_, batch_ * 0.8);
+        const auto elapsed = std::chrono::duration<double>(time - started_).count();
         const auto weight = std::min(1.0, interval / 2);
-        const auto nextWork = (work - sampledWork_) / interval;
+        const auto nextWork = std::max(0.0, work - sampledWork_) / interval;
         const auto nextWrite = (written_ - sampledWritten_) / interval;
-        if (nextWork > 0) lastWork_ = time;
-        workRate_ = workRate_.value_or(nextWork) * (1 - weight) + nextWork * weight;
+        if (nextWork > 0 || observedIO_ > sampledIO_) lastWork_ = time;
         writeRate_ = writeRate_.value_or(nextWrite) * (1 - weight) + nextWrite * weight;
         progress.writeBytesPerSecond = nextWrite == 0 ? 0 : *writeRate_;
-        if (time - started_ >= std::chrono::seconds(1) && work > 0 && work < total_ &&
-            time - lastWork_ < std::chrono::seconds(2) && *workRate_ > 0) {
-            const auto remaining = (total_ - work) / *workRate_;
-            if (std::isfinite(remaining)) progress.estimatedSecondsRemaining = remaining;
-        }
+        const auto average = work / elapsed;
+        const auto trendWeight = -std::expm1(-interval / 40);
+        recentRate_ = recentRate_.value_or(average) * (1 - trendWeight) + nextWork * trendWeight;
+        if (elapsed >= 5 && work > 0 && work < total_ && time - lastWork_ < std::chrono::seconds(45)) {
+            if (nextWork > 0) {
+                const auto target = (total_ - work) / (0.75 * average + 0.25 * *recentRate_);
+                if (remaining_) {
+                    const auto countdown = std::max(1.0, *remaining_ - interval);
+                    const auto limit = std::max(1.0, countdown * 0.035) * interval;
+                    const auto correction = (target - countdown) * -std::expm1(-interval / 12);
+                    remaining_ = std::max(1.0, countdown + std::clamp(correction, -limit, limit));
+                } else if (std::isfinite(target)) remaining_ = std::max(1.0, target);
+            }
+        } else remaining_.reset();
+        progress.estimatedSecondsRemaining = remaining_;
         sampled_ = time;
         sampledWork_ = work;
         sampledWritten_ = written_;
+        sampledIO_ = observedIO_;
         return progress;
     }
     std::mutex mutex_;
     std::condition_variable_any wake_;
-    const double total_;
+    double total_;
     Clock::time_point started_, sampled_, lastWork_;
     double completed_{}, batch_{}, batchIO_{}, written_{}, sampledWork_{}, sampledWritten_{};
-    std::optional<double> workRate_, writeRate_;
+    double observedIO_{}, sampledIO_{};
+    std::optional<double> recentRate_, remaining_, writeRate_;
     std::jthread timer_;
 };
 struct Prepared {
@@ -129,12 +219,18 @@ Json jobJSON(const BackupJob& job) {
     return {{"id", job.id}, {"volume", job.volume}, {"format", job.format}, {"relative", job.relative},
         {"sourceId", job.sourceId}, {"source", utf8(job.source)}, {"target", utf8(job.target)},
         {"automatic", job.automatic}, {"restoreOnly", job.restoreOnly}, {"set", job.set},
-        {"ejectAfterBackup", job.ejectAfterBackup}, {"volumeName", job.volumeName}};
+        {"ejectAfterBackup", job.ejectAfterBackup}, {"volumeName", job.volumeName},
+        {"existingFiles", job.existingFiles == ExistingFiles::updateFromSource ? "updateFromSource" :
+            job.existingFiles == ExistingFiles::reuseIdentical ? "reuseIdentical" : "preserve"}};
 }
 BackupJob loadJob(const Json& j) {
-    return {identifier(j.at("id")), j.at("volume"), j.at("format"), j.at("relative"), j.at("sourceId"),
+    auto job = BackupJob{identifier(j.at("id")), j.at("volume"), j.at("format"), j.at("relative"), j.at("sourceId"),
         path(j.at("source").get<std::string>()), path(j.at("target").get<std::string>()), j.at("automatic"), j.at("restoreOnly"),
         j.value("set", ""), j.value("ejectAfterBackup", false), j.value("volumeName", "")};
+    const auto policy = j.value("existingFiles", job.set.empty() ? "preserve" : "updateFromSource");
+    job.existingFiles = policy == "updateFromSource" ? ExistingFiles::updateFromSource :
+        policy == "reuseIdentical" ? ExistingFiles::reuseIdentical : ExistingFiles::preserve;
+    return job;
 }
 namespace {
 void validateFolders(const fs::path& source, const fs::path& target, const fs::path& storage) {
@@ -185,7 +281,7 @@ Json makeEdit(std::string method, std::string rel, const std::optional<Stamp>& b
 }
 
 Prepared prepare(const Work& work, const Tree& source, const Tree& target, const Tree& scratch,
-                 const IOProfile& profile, bool adoptExisting, TransferProgress& meter) {
+                 const IOProfile& profile, ExistingFiles existingFiles, TransferProgress& meter) {
     Prepared result;
     const auto& rel = work.path;
     if (!validPath(rel) || !representable(rel) || (work.source && work.source->kind == Kind::unsupported)) {
@@ -236,7 +332,8 @@ Prepared prepare(const Work& work, const Tree& source, const Tree& target, const
     }
     const auto stamp = *work.source;
     const bool adopting = actual && work.old.is_null();
-    if (actual && (link(work.old) || (adopting && (!adoptExisting || !exactName(target, rel) || stamp.kind == Kind::link)))) {
+    if (actual && (link(work.old) || (adopting && (existingFiles == ExistingFiles::preserve ||
+        !exactName(target, rel) || stamp.kind == Kind::link)))) {
         result.issue = "目标位置已有未管理文件";
         return result;
     }
@@ -356,6 +453,12 @@ Prepared prepare(const Work& work, const Tree& source, const Tree& target, const
         next["target"] = portableStamp(*actual);
         auto original = oldRecord(target, work, *actual, targetHashes);
         const bool bytesDiffer = result.patchBytes != 0 || actual->size != stamp.size;
+        if (adopting && bytesDiffer && existingFiles != ExistingFiles::updateFromSource) {
+            output.reset();
+            if (result.patchBytes) scratch.remove(stage);
+            result.issue = "目标已有同名文件，内容不同，已保留";
+            return result;
+        }
         const auto expectedTarget = adopting ? Json(nullptr) : work.old.value("target", Json(nullptr));
         const bool metadataChanged = !adopting && (work.old.at("attributes") != next.at("attributes") ||
             (work.checkTarget && expectedTarget.is_object() &&
@@ -406,7 +509,8 @@ void SyncEngine::publish(bool force) {
     auto time = Clock::now();
     if (force || time - published_ >= std::chrono::milliseconds(200)) {
         auto current = view_;
-        if (current.progress.state == SyncState::syncing && publishedView_.progress.state == SyncState::syncing) {
+        if ((current.progress.state == SyncState::syncing || current.progress.state == SyncState::savingPoint) &&
+            (publishedView_.progress.state == SyncState::syncing || publishedView_.progress.state == SyncState::savingPoint)) {
             current.progress.writeBytesPerSecond = publishedView_.progress.writeBytesPerSecond;
             current.progress.estimatedSecondsRemaining = publishedView_.progress.estimatedSecondsRemaining;
         }
@@ -435,6 +539,19 @@ void SyncEngine::start(bool connect) {
 void SyncEngine::refreshConnection() {
     try { refresh(); publish(true); } catch (const std::exception& error) { fail(error); }
 }
+void SyncEngine::probeRegistration(const Volume& volume) {
+    if (view_.job.id.empty() || !view_.job.set.empty()) return;
+    try {
+        require(allowInternal_ || volume.format == view_.job.format, "目标卷与登记的硬盘不符");
+        const Tree disk(volume.mount);
+        const auto relative = view_.job.relative;
+        if (!Repository::hasRegistration(disk, relative))
+            throw MissingBackup("硬盘已连接，但找不到原备份目录或配置文件。可找回原位置，或重新运行新手引导。");
+        const Tree folder(relative.empty() ? disk.root() : disk.root() / path(relative));
+        require(identifier(Repository::readMarker(folder).at("job")) == view_.job.id, "备份位置属于另一任务");
+        if (view_.progress.needsTargetSelection) disconnect();
+    } catch (const std::exception& e) { fail(e); }
+}
 void SyncEngine::disconnect() {
     drain();
     repo_.reset();
@@ -442,6 +559,7 @@ void SyncEngine::disconnect() {
     mappedVolume_.reset();
     view_.volume.reset();
     view_.progress.state = SyncState::disconnected;
+    view_.progress.needsTargetSelection = false;
     view_.progress.message.clear();
     suppress_ = false;
     publish(true);
@@ -488,12 +606,62 @@ void SyncEngine::openExisting(const fs::path& out) {
     const auto volume = inspect(target.root());
     require(volume.external || allowInternal_, "请选择外置备份硬盘");
     auto marker = Repository::readMarker(target);
+    if (view_.job.id == identifier(marker.at("job")) && view_.job.volume == volume.id) {
+        refreshConnection();
+        return;
+    }
     auto relative = target.root().lexically_relative(volume.mount);
     setJob({identifier(marker.at("job")), volume.id, marker.at("format"), relative == "." ? "" : utf8(relative), "",
         {}, target.root(), false, true, {}, false, volume.label});
     saveJob();
     refresh();
     publish(true);
+}
+void SyncEngine::relink(const fs::path& target) {
+    const auto job = view_.job;
+    require(!job.id.empty() && job.set.empty() && view_.progress.needsTargetSelection, "原任务已改变");
+    const Tree folder(target);
+    const auto volume = inspect(folder.root());
+    require(volume.id == job.volume && volume.format == job.format, "请选择原先登记的硬盘");
+    if (!job.restoreOnly) validateFolders(sourceTree().root(), folder.root(), storage_);
+    Repository::relink(folder, volume, job.relative, job.id);
+    index_->put("meta", "relinkVerify", true);
+    repo_.reset();
+    targetWatch_.reset();
+    view_.job.target = folder.root();
+    view_.job.relative = utf8(folder.root().lexically_relative(Tree(volume.mount).root()));
+    saveJob();
+    refresh();
+    publish(true);
+}
+void SyncEngine::retire() {
+    if (view_.job.id.empty()) return;
+    settings_->transaction([&] {
+        settings_->put("retiredJobs", view_.job.id, jobJSON(view_.job));
+        settings_->remove("settings", "job");
+    });
+    sourceWatch_.reset();
+    targetWatch_.reset();
+    repo_.reset();
+    index_.reset();
+    draft_.reset();
+    view_ = {};
+}
+void SyncEngine::organize() {
+    refresh();
+    require(repo_ && view_.volume && view_.job.set.empty(), "请先连接单文件夹备份");
+    repo_->organize(*view_.volume);
+    repo_.reset();
+    targetWatch_.reset();
+    refresh();
+    publish(true);
+}
+void SyncEngine::setExistingFiles(ExistingFiles policy) {
+    require(!view_.job.id.empty() && !view_.job.restoreOnly, "请先设置备份");
+    if (view_.job.existingFiles == policy) return;
+    view_.job.existingFiles = policy;
+    saveJob();
+    recordChanges({{}, true}, true);
 }
 Tree SyncEngine::sourceTree() const {
     require(!view_.job.source.empty(), "请选择源文件夹");
@@ -571,7 +739,10 @@ bool SyncEngine::requiresTakeover() {
 void SyncEngine::refresh() {
     if (view_.job.id.empty()) return;
     if (repo_) {
-        try { repo_->tree.check(); } catch (...) {
+        try {
+            repo_->tree.check();
+            if (!repo_->tree.entry(markerPath)) throw MissingBackup("原备份任务配置已丢失");
+        } catch (...) {
             repo_.reset();
             targetWatch_.reset();
             view_.volume.reset();
@@ -596,12 +767,14 @@ void SyncEngine::refresh() {
         suppress_ = false;
     }
     if (mappedVolume_) require(representable(view_.job.relative), "备份文件夹名称需在 Mac 上打开");
-    fs::path target = mappedVolume_ ? mappedVolume_->mount / path(view_.job.relative) : view_.job.target;
+    const auto mounted = mappedVolume_ ? mappedVolume_ : findMountedVolume(view_.job.volume);
+    fs::path target = mounted ? mounted->mount / path(view_.job.relative) : view_.job.target;
     auto attached = [&] {
         try { return inspect(target).id == view_.job.volume && fs::is_directory(target); }
         catch (...) { return false; }
     };
     if (!attached()) {
+        if (mounted) throw MissingBackup("硬盘已连接，但原备份文件夹不在登记的位置。");
         const auto mount = findVolume(view_.job.volume);
         if (mount) target = view_.job.relative.empty() ? *mount : *mount / path(view_.job.relative);
     }
@@ -611,6 +784,8 @@ void SyncEngine::refresh() {
         return;
     }
     auto volume = mappedVolume_ ? *mappedVolume_ : inspect(target);
+    if (!mappedVolume_ && !Repository::hasRegistration(Tree(volume.mount), view_.job.relative))
+        throw MissingBackup("硬盘已连接，但找不到原备份配置。可找回原位置，或重新运行新手引导。");
     Tree tree = mappedVolume_ ? Repository::member(Tree(volume.mount), view_.job.relative, view_.job.id) : Tree(target);
     require(allowInternal_ || (volume.external && volume.format == view_.job.format), "目标卷与登记的硬盘不符");
     require(identifier(Repository::readMarker(tree).at("job")) == view_.job.id, "备份位置属于另一任务");
@@ -636,6 +811,7 @@ void SyncEngine::refresh() {
     view_.progress.tracked = index_->count("file");
     view_.progress.state = requiresTakeover() ? SyncState::takeoverRequired : (paused_ ? SyncState::paused : SyncState::ready);
     view_.progress.message.clear();
+    view_.progress.needsTargetSelection = false;
 }
 void SyncEngine::recordChanges(const Changes& changes, bool target) {
     if (!index_ || (changes.paths.empty() && !changes.full)) return;
@@ -786,6 +962,7 @@ void SyncEngine::releaseForEjection() {
 void SyncEngine::fail(const std::exception& error) {
     view_.progress.state = SyncState::needsAttention;
     view_.progress.message = error.what();
+    view_.progress.needsTargetSelection = dynamic_cast<const MissingBackup*>(&error) != nullptr;
     if (repo_) {
         try { repo_->tree.check(); } catch (...) {
             repo_.reset();
@@ -815,9 +992,11 @@ SyncProgress SyncEngine::run(bool verify) {
     if (!repo_) { publish(true); return view_.progress; }
     if (requiresTakeover()) { view_.progress.state = SyncState::takeoverRequired; publish(true); return view_.progress; }
     require(!view_.job.restoreOnly, "请先设置备份任务");
+    verify |= index_->get("meta", "relinkVerify") == true;
     const auto source = sourceTree();
     const auto scratch = Tree(storage_ / "scratch");
     const auto begun = Clock::now();
+    BackupRound round(*index_);
     auto& p = view_.progress;
     if (!sourceDevice_) {
         try { sourceDevice_ = inspect(source.root()).device; }
@@ -830,7 +1009,7 @@ SyncProgress SyncEngine::run(bool verify) {
     const IOProfile profile(medium(*sourceDevice_), medium(view_.volume->device));
     repo_->ioProfile = profile;
     view_.sourceDevice = sourceDevice_;
-    const bool adoptExisting = !view_.job.set.empty();
+    const auto existingFiles = view_.job.existingFiles;
     const auto priorUnmanaged = p.unmanaged;
     p = {};
     p.ioBufferBudget = static_cast<int64_t>(profile.bufferBudget());
@@ -850,10 +1029,12 @@ SyncProgress SyncEngine::run(bool verify) {
         sourceGap_ = false;
     }
     const auto sourceDirty = index_->all("sourceDirty"), targetDirty = index_->all("targetDirty");
-    const auto fullSource = verify || index_->get("meta", "sourceFull") == true;
+    const auto fullSource = verify || index_->get("meta", "sourceFull") == true ||
+        index_->get("meta", "sourceExclusions") != true;
     const auto fullTarget = verify || index_->get("meta", "targetFull") == true;
     std::map<std::string, Work> candidates;
     std::set<std::string> blocked;
+    SourceExclusions exclusions(source);
     auto add = [&](const std::string& rel, const std::optional<Stamp>& stamp, uint32_t flags, bool targetEvidence) {
         if (paused_) throw Paused();
         auto [it, inserted] = candidates.try_emplace(rel);
@@ -866,11 +1047,13 @@ SyncProgress SyncEngine::run(bool verify) {
             ++p.examined;
             publish();
         }
-        item.source = stamp;
+        item.excludedSource = exclusions.contains(rel);
+        item.source = item.excludedSource ? std::nullopt : stamp;
         item.flags |= flags;
         item.checkTarget |= targetEvidence;
     };
     const auto probeSource = [&](const std::string& rel) -> std::optional<Stamp> {
+        if (exclusions.contains(rel)) return {};
         if (!representable(rel)) return Stamp{.kind = Kind::unsupported};
         return source.entry(rel);
     };
@@ -882,7 +1065,7 @@ SyncProgress SyncEngine::run(bool verify) {
             const auto observation = index_->get("observed", rel);
             if (verify || !observation.is_object() || !stable(observation.value("source", Json(nullptr)), stamp))
                 add(rel, stamp, verify ? contentChange : 0, verify);
-        }, false);
+        }, false, [&](const auto& rel) { return exclusions.contains(rel); });
         for (const auto& [rel, record] : index_->all("file")) {
             if (!seen.contains(rel)) add(rel, {}, 0, verify);
         }
@@ -890,12 +1073,14 @@ SyncProgress SyncEngine::run(bool verify) {
     for (const auto& [rel, rawFlags] : sourceDirty) {
         const auto flags = rawFlags.get<uint32_t>();
         auto stamp = probeSource(rel);
+        if (!stamp && exclusions.contains(rel) && index_->get("file", rel).is_null()) continue;
         if (stamp && (flags & nameChange) && !exactName(source, rel)) stamp.reset();
         add(rel, stamp, flags, verify);
         if (!stamp) {
             for (const auto& [child, _] : index_->below("file", rel)) if (child != rel) add(child, probeSource(child), flags, verify);
         } else if (stamp->kind == Kind::directory && (flags & nameChange)) {
-            source.walk(rel, [&](const std::string& child, const Stamp& item) { add(child, item, flags, verify); });
+            source.walk(rel, [&](const std::string& child, const Stamp& item) { add(child, item, flags, verify); },
+                        true, [&](const auto& child) { return exclusions.contains(child); });
         }
     }
     if (fullTarget) {
@@ -1025,7 +1210,8 @@ SyncProgress SyncEngine::run(bool verify) {
         publish(true);
     }
     double totalWork = 0;
-    for (const auto& [_, items] : waves) for (const auto& item : items) totalWork += item.estimatedWork();
+    for (const auto& [_, items] : waves) for (const auto& item : items) totalWork += 2 * item.estimatedWork();
+    std::map<std::string, double> pointWork;
     TransferProgress::Callback sample;
     if (notify_ && p.planned > 0) {
         // Sample a consistent snapshot even when a single batch takes seconds.
@@ -1052,7 +1238,7 @@ SyncProgress SyncEngine::run(bool verify) {
             const auto workers = std::min(profile.workers, count);
             auto workStripe = [&](size_t worker) {
                 for (size_t i = worker; i < count; i += workers) {
-                    try { results[i] = prepare(items[offset + i], source, repo_->tree, scratch, profile, adoptExisting, meter); }
+                    try { results[i] = prepare(items[offset + i], source, repo_->tree, scratch, profile, existingFiles, meter); }
                     catch (const std::system_error& e) {
                         results[i].issue = e.what();
                         results[i].retry = e.code().value() == 32 || e.code().value() == 33;
@@ -1068,6 +1254,7 @@ SyncProgress SyncEngine::run(bool verify) {
             workStripe(0);
             for (auto& thread : threads) thread.get();
             auto batch = repo_->batch();
+            batch["run"] = round.tag;
             PackWriter writer(*repo_, identifier(batch.at("id")), [&](size_t size) { meter.record(0, size); });
             std::unordered_map<std::string, Patch> patches;
             std::unordered_map<std::string, std::optional<Stamp>> expected;
@@ -1084,6 +1271,12 @@ SyncProgress SyncEngine::run(bool verify) {
             for (size_t i = 0; i < count; ++i) {
                 auto& result = results[i];
                 const auto& item = items[offset + i];
+                if (result.edit.is_null() || !result.issue.empty()) meter.omit(item.estimatedWork());
+                else {
+                    const auto archive = result.edit.at("method") == "attributes" ? double(blockSize) : item.estimatedWork();
+                    pointWork[item.path] += archive;
+                    meter.omit(item.estimatedWork() - archive);
+                }
                 p.sourceRead += result.read;
                 p.targetRead += result.targetRead;
                 p.latestWritten += result.written;
@@ -1118,8 +1311,13 @@ SyncProgress SyncEngine::run(bool verify) {
                 p.historyWritten += writer.bytes();
                 repo_->commit(batch, patches, [&] {
                     source.check();
+                    SourceExclusions currentExclusions(source);
                     for (auto i : ready) {
                         const auto& item = items[offset + i];
+                        if (item.excludedSource) {
+                            require(currentExclusions.contains(item.path), "源目录的缓存规则已改变，请重新同步");
+                            continue;
+                        }
                         auto current = source.entry(item.path);
                         require(current == item.source || (current && item.source && current->kind == Kind::directory &&
                             current->identity == item.source->identity), "提交前源文件已变化");
@@ -1162,17 +1360,28 @@ SyncProgress SyncEngine::run(bool verify) {
             index_->put("retry", rel, attempts);
         }
         index_->put("meta", "sourceFull", false);
+        index_->put("meta", "sourceExclusions", true);
         index_->put("meta", "targetFull", false);
         if (cursor) index_->put("meta", "usn", Json{{"journal", cursor->journal}, {"next", cursor->next}});
         if (issues == 0 && (verify || index_->get("meta", "lastVerify").is_null())) index_->put("meta", "lastVerify", now().seconds);
     });
     if (issues == 0) {
+        p.state = SyncState::savingPoint;
         p.message = "正在保存备份时间点";
         publish(true);
         RestorePointStore points(*repo_, fault_);
         points.capture([&](size_t bytes) { p.targetRead += bytes; meter.record(bytes, 0); },
             [&](size_t bytes) { p.historyWritten += bytes; meter.record(0, bytes); publish(); },
-            [&] { if (paused_.load()) throw Paused(); });
+            [&] { if (paused_.load()) throw Paused(); },
+            [&](const std::string& entry) {
+                if (const auto work = pointWork.find(entry); work != pointWork.end()) {
+                    meter.begin(work->second);
+                    pointWork.erase(work);
+                    return true;
+                }
+                return false;
+            }, [&] { meter.complete(); });
+        meter.finish();
         const auto lastPointPrune = index_->get("meta", "points.lastPrune");
         if (lastPointPrune.is_null() || now().seconds - integer(lastPointPrune) >= 86400) {
             points.prune();
@@ -1192,6 +1401,8 @@ SyncProgress SyncEngine::run(bool verify) {
     p.state = issues ? SyncState::needsAttention : SyncState::upToDate;
     p.message = issues ? "打开活动记录查看需要处理的项目" : "";
     p.elapsedSeconds = std::chrono::duration<double>(Clock::now() - begun).count();
+    round.finish(issues, p.elapsedSeconds);
+    if (!issues) index_->remove("meta", "relinkVerify");
     p.currentPath.clear();
     meter.stop();
     view_.volume = inspect(view_.job.target);
@@ -1224,6 +1435,30 @@ Json SyncEngine::history() {
     });
     for (auto& item : records) rows.push_back(std::move(item));
     return rows;
+}
+Json SyncEngine::backupRuns() {
+    auto rows = Json::array();
+    if (!index_) return rows;
+    for (const auto& [_, row] : index_->all("run")) rows.push_back(row);
+    std::sort(rows.begin(), rows.end(), [](const Json& lhs, const Json& rhs) {
+        const auto a = eventTime(lhs.at("started")), b = eventTime(rhs.at("started"));
+        return std::tie(a.seconds, a.nanoseconds) > std::tie(b.seconds, b.nanoseconds);
+    });
+    return rows;
+}
+Json SyncEngine::backupChanges(std::string_view run, std::string_view kind, std::string_view query, int64_t offset) {
+    return index_ ? index_->runChanges(identifier(std::string(run)), kind, query, offset, 200) :
+        Json{{"total", 0}, {"rows", Json::array()}};
+}
+std::optional<double> SyncEngine::typicalDuration() {
+    std::vector<double> durations;
+    for (const auto& run : backupRuns()) {
+        if (run.at("outcome") == "completed" && run.contains("elapsed")) durations.push_back(run.at("elapsed").get<double>());
+        if (durations.size() == 5) break;
+    }
+    if (durations.empty()) return {};
+    std::sort(durations.begin(), durations.end());
+    return (durations[(durations.size() - 1) / 2] + durations[durations.size() / 2]) * 0.5;
 }
 Json SyncEngine::restorePoints() {
     if (!repo_) {
@@ -1352,7 +1587,7 @@ void SyncEngine::confirmTakeover(std::string_view preview, const std::map<std::s
     require(source.identity().identity == draft_->identity, "源文件夹已替换");
     auto plan = index_->get("meta", "alignment");
     if (draft_->preview.resuming) {
-        require(plan.at("id") == preview && plan.at("source") == draft_->identity &&
+        require(plan.at("id").get_ref<const std::string&>() == preview && plan.at("source") == draft_->identity &&
                 (plan.at("writer") == repo_->owner || repo_->owner == host_) &&
                 equalSnapshots(diskSnapshot(), plan.at("disk").get<Records>()), "备份内容已变更，无法继续上次接管");
     } else {

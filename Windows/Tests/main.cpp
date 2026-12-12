@@ -1,6 +1,7 @@
 #include "../Core/RestorePoints.h"
 #include "../Core/DiskDiagnostics.h"
 #include "../Core/Coordinator.h"
+#include "../Core/BackupInspection.h"
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
@@ -735,9 +736,80 @@ void interop(const fs::path& input, const fs::path& output, const fs::path& volu
     }
 }
 
+void compareSwiftInspection(const fs::path& standalone, const fs::path& collection) {
+    auto readOnly = [](const fs::path& root) {
+        const Tree disk(root);
+        std::map<std::string, std::pair<Bytes, Stamp>> before;
+        disk.walk({}, [&](const auto& rel, const auto& stamp) {
+            if (stamp.kind == Kind::regular) before.emplace(rel, std::pair{sha256(read(disk, rel)), stamp});
+        }, false);
+        auto volume = inspect(root);
+        volume.mount = root;
+        volume.format = "exfat"; // Replay the real exFAT fixture without formatting the local filesystem.
+        auto report = inspectBackup(disk, volume, root);
+        std::map<std::string, std::pair<Bytes, Stamp>> after;
+        disk.walk({}, [&](const auto& rel, const auto& stamp) {
+            if (stamp.kind == Kind::regular) after.emplace(rel, std::pair{sha256(read(disk, rel)), stamp});
+        }, false);
+        expect(before == after, "inspection does not acquire a writer lock, rewrite or recover a Swift fixture");
+        return report;
+    };
+    const auto old = readOnly(standalone), set = readOnly(collection);
+    expect(old.layout == 0 && old.members.size() == 1 && old.members.front().protocol == 2, "read Mac standalone descriptor");
+    const auto& version = old.members.front();
+    expect(version.pending && version.generation >= 2 && version.files == 1 &&
+           version.versions >= 1 && version.points >= 2 && version.lastPoint && version.issue.empty(),
+           "Mac pending edit is visible with committed history and time points");
+    expect(set.layout == 2 && set.revision >= 1 && set.members.size() == 1 && set.members.front().enabled &&
+           set.members.front().files == 1 && set.members.front().versions == 1 && set.members.front().issue.empty(),
+           "read real Swift collection, mapping, generation and history");
+    std::cout << "Mac 1.8.3 fixtures: standalone v2 and collection layout 2 verified; files and journals unchanged\n";
+}
+
+void backupRounds(const fs::path& volume) {
+    Fixture f(volume);
+    const Tree source(f.source);
+    write(source, "sample.txt", "a");
+    SyncEngine engine(f.state, {}, true);
+    engine.configure(f.source, f.target, false);
+    expect(engine.sync().state == SyncState::upToDate, "first backup round");
+    write(source, "sample.txt", "b");
+    engine.recordChanges({{{"sample.txt", contentChange}}});
+    expect(engine.sync().state == SyncState::upToDate, "second backup round");
+    expect(engine.sync().state == SyncState::upToDate, "record no-change backup round");
+    const auto runs = engine.backupRuns();
+    expect(runs.size() == 3 && runs[0].at("outcome") == "completed" && runs[0].at("added") == 0 &&
+           runs[1].at("updated") == 1 && runs[2].at("added") == 1, "classify complete rounds");
+    const auto second = identifier(runs[1].at("id"));
+    expect(engine.backupChanges(second, "added", "", 0).at("total") == 0 &&
+           engine.backupChanges(second, "updated", "SAMPLE", 0).at("total") == 1, "filter by file name and kind");
+    expect(engine.typicalDuration().has_value(), "completed rounds can inform time estimates");
+}
+void relinkStandalone(const fs::path& volume) {
+    Fixture f(volume);
+    const Tree source(f.source);
+    write(source, "sample.txt", "a");
+    SyncEngine engine(f.state, {}, true);
+    engine.configure(f.source, f.target, false);
+    expect(engine.sync().state == SyncState::upToDate, "backup before relocating the folder");
+    const auto id = engine.presentation().job.id;
+    engine.disconnect();
+    auto next = f.target.parent_path() / path("bg-moved-" + uuid());
+    fs::rename(f.target, next);
+    f.target = next;
+    engine.refreshConnection();
+    expect(engine.presentation().progress.needsTargetSelection, "recognized volume with missing destination");
+    write(source, "sample.txt", "b");
+    engine.relink(next);
+    expect(engine.presentation().job.id == id && engine.sync().state == SyncState::upToDate, "relink keeps the original job");
+    expect(read(Tree(next), "sample.txt") == "b" && engine.history().size() == 1, "relink verifies contents and retains history");
+}
+
 int entry(std::vector<std::string> args) {
     try {
-        if (args.size() == 5 && args[1] == "--benchmark") {
+        if (args.size() == 4 && args[1] == "--inspect-swift") {
+            compareSwiftInspection(path(args[2]), path(args[3]));
+        } else if (args.size() == 5 && args[1] == "--benchmark") {
             benchmark(std::stoi(args[2]), path(args[3]), path(args[4]));
         } else if (args.size() == 5 && args[1] == "--set-interop") {
             setInterop(path(args[2]), path(args[3]), path(args[4]));
@@ -748,6 +820,10 @@ int entry(std::vector<std::string> args) {
             std::cout << "Incremental backup\n" << std::flush;
             restorePoints(volume);
             incremental(volume);
+            backupRounds(volume);
+#ifdef _WIN32
+            relinkStandalone(volume);
+#endif
             std::cout << "Interrupted transactions\n" << std::flush;
             for (auto at : {Interruption::prepared, Interruption::firstBlock, Interruption::applied, Interruption::committed})
                 interrupted(volume, at);

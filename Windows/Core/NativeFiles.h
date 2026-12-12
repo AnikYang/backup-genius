@@ -106,7 +106,7 @@ public:
     File file(std::string_view relative, File::Mode mode = File::Mode::read, bool sequential = false) const;
     std::vector<std::string> children(std::string_view relative = {}) const;
     void walk(std::string_view relative, const std::function<void(const std::string&, const Stamp&)>&,
-              bool skipControl = true) const;
+              bool skipControl = true, const std::function<bool(const std::string&)>& skip = {}) const;
     void mkdir(std::string_view relative) const;
     void parents(std::string_view relative) const;
     void rename(std::string_view from, std::string_view to, bool replace = false) const;

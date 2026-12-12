@@ -93,7 +93,9 @@ BackupSetStore::BackupSetStore(Volume info, std::function<void(SetInterruption)>
     : disk(info.mount), volume(std::move(info)), lease_(disk.checked(prepareLock(disk))), fault_(std::move(fault)) {}
 std::optional<BackupSet> BackupSetStore::read(const Tree& disk, std::string_view format) {
     if (!disk.entry(marker)) return {};
-    auto set = readSet(Json::parse(disk.readDocument(marker)));
+    const auto descriptor = Json::parse(disk.readDocument(marker));
+    if (integer(descriptor.at("layout")) == 1) return {};
+    auto set = readSet(descriptor);
     require(set.format == format, "备份集合与硬盘格式不符");
     return set;
 }
@@ -190,7 +192,7 @@ void BackupSetStore::checkRootSlot(bool existing) {
     const auto root = disk.entry(backupRoot);
     require(!root || root->kind == Kind::directory, "硬盘上的 BackupGenius 名称已被占用");
     require(!disk.entry(control) && !disk.entry(identityFile) && !disk.entry(join(backupRoot, control)) &&
-            (existing || !disk.entry(join(backupRoot, "._.backup-genius.json"))), "备份位置与已有任务重叠");
+            (existing || !disk.entry(marker)), "备份位置与已有任务重叠");
 }
 void BackupSetStore::checkTargetSlot(std::string_view folder) {
     const auto slot = [&](const std::string& relative) {
